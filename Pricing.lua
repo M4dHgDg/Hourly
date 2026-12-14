@@ -1,0 +1,569 @@
+local addonName, Hourly = ...
+
+Hourly.atAuctionHouse = false
+Hourly.ahScanInProgress = false
+
+local REPLICATE_COOLDOWN = 910 -- 15 min 10 sec (Blizzard 15-min account throttle)
+local CHUNK_SIZE = 450         -- Auctions processed per frame to avoid client freeze
+local BIND_ON_PICKUP = 1       -- LE_ITEM_BIND_ON_ACQUIRE
+
+local replicateQueue = nil
+local replicateMins = nil
+local replicateIndex = 0
+local replicateTotal = 0
+local passiveUpdatedCount = 0
+local passiveNotifyTimer = nil
+
+-- Pending item info requests (when an item drops before client caches it)
+local pendingItemCallbacks = {}
+local openableCache = {}
+local scanTooltip = nil
+
+-- Automatically detect openable containers (clams, strongboxes, lockboxes, bags, pouches)
+-- using Blizzard's built-in ITEM_OPENABLE ("<Right Click to Open>") and LOCKED ("Locked") lines.
+function Hourly:IsItemOpenable(itemID)
+    if not itemID then return false end
+    if openableCache[itemID] ~= nil then
+        return openableCache[itemID]
+    end
+
+    local openableStr = ITEM_OPENABLE or "<Right Click to Open>"
+    local lockedStr = LOCKED or "Locked"
+
+    -- Modern WoW (16001 / 12.0+): C_TooltipInfo.GetItemByID
+    if C_TooltipInfo and C_TooltipInfo.GetItemByID then
+        local ok, data = pcall(C_TooltipInfo.GetItemByID, itemID)
+        if ok and data and data.lines and #data.lines > 0 then
+            local found = false
+            for _, line in ipairs(data.lines) do
+                local txt = line.leftText
+                if txt and not self.IsSecret(txt) then
+                    if txt == openableStr or txt == lockedStr then
+                        found = true
+                        break
+                    end
+                end
+            end
+            openableCache[itemID] = found
+            return found
+        end
+    end
+
+    -- Fallback: hidden GameTooltip scan
+    if CreateFrame and WorldFrame then
+        if not scanTooltip then
+            scanTooltip = CreateFrame("GameTooltip", "HourlyScanTooltip", nil, "GameTooltipTemplate")
+            scanTooltip:SetOwner(WorldFrame, "ANCHOR_NONE")
+        end
+        scanTooltip:ClearLines()
+        local ok = pcall(scanTooltip.SetItemByID, scanTooltip, itemID)
+        if ok then
+            local numLines = scanTooltip:NumLines() or 0
+            if numLines > 0 then
+                local found = false
+                for i = 1, numLines do
+                    local fs = _G["HourlyScanTooltipTextLeft" .. i]
+                    local txt = fs and fs:GetText()
+                    if txt and not self.IsSecret(txt) then
+                        if txt == openableStr or txt == lockedStr then
+                            found = true
+                            break
+                        end
+                    end
+                end
+                openableCache[itemID] = found
+                return found
+            end
+        end
+    end
+
+    return false
+end
+
+-- ============================================================================
+-- Price Database Access & Helpers
+-- ============================================================================
+
+function Hourly:RecountAHItems()
+    if not self.db or not self.db.prices then return 0 end
+    local count = 0
+    for _, rec in pairs(self.db.prices) do
+        if rec.ah and rec.ah > 0 then
+            count = count + 1
+        end
+    end
+    self.db.ahMeta.itemCount = count
+    return count
+end
+
+function Hourly:SaveItemRecord(itemID, vendorPrice, ahPrice, itemName, itemQuality)
+    if not itemID or itemID <= 0 then return nil end
+    if not self.db or not self.db.prices then return nil end
+
+    local rec = self.db.prices[itemID]
+    if not rec then
+        rec = {}
+        self.db.prices[itemID] = rec
+    end
+
+    if itemName and itemName ~= "" then
+        rec.name = itemName
+    end
+    if itemQuality ~= nil then
+        rec.quality = itemQuality
+    end
+    if vendorPrice ~= nil and vendorPrice >= 0 then
+        rec.vendor = math.floor(vendorPrice)
+    end
+    if ahPrice ~= nil and ahPrice > 0 then
+        local wasEmpty = not (rec.ah and rec.ah > 0)
+        rec.ah = math.floor(ahPrice)
+        rec.ahUpdated = time()
+        if wasEmpty then
+            self.db.ahMeta.itemCount = (self.db.ahMeta.itemCount or 0) + 1
+        end
+        self.db.ahMeta.lastAnyUpdate = rec.ahUpdated
+    end
+
+    return rec
+end
+
+-- Optional fallback to Auctionator / TSM if our own AH DB does not have a price yet
+function Hourly:GetExternalAHPrice(itemID, itemLink)
+    if not itemID and not itemLink then return 0 end
+
+    if Auctionator and Auctionator.API and Auctionator.API.v1 then
+        if itemLink and Auctionator.API.v1.GetAuctionPriceByItemLink then
+            local ok, price = pcall(Auctionator.API.v1.GetAuctionPriceByItemLink, "Hourly", itemLink)
+            if ok and type(price) == "number" and price > 0 then
+                return math.floor(price)
+            end
+        end
+        if itemID and Auctionator.API.v1.GetAuctionPriceByItemID then
+            local ok, price = pcall(Auctionator.API.v1.GetAuctionPriceByItemID, "Hourly", itemID)
+            if ok and type(price) == "number" and price > 0 then
+                return math.floor(price)
+            end
+        end
+    end
+
+    if TSM_API and TSM_API.GetCustomPriceValue then
+        if itemLink and TSM_API.ToItemString then
+            local okStr, itemStr = pcall(TSM_API.ToItemString, itemLink)
+            if okStr and itemStr then
+                local ok, price = pcall(TSM_API.GetCustomPriceValue, "DBMinBuyout", itemStr)
+                if ok and type(price) == "number" and price > 0 then
+                    return math.floor(price)
+                end
+            end
+        end
+        if itemID then
+            local ok, price = pcall(TSM_API.GetCustomPriceValue, "DBMinBuyout", "i:" .. tostring(itemID))
+            if ok and type(price) == "number" and price > 0 then
+                return math.floor(price)
+            end
+        end
+    end
+
+    return 0
+end
+
+-- Resolve unit price (copper) and source ("AH", "EXTERNAL", or "VENDOR") for an item.
+-- Poor (Gray, quality == 0) and Soulbound/BoP items ALWAYS use Vendor price.
+-- Common (White, quality >= 1) and higher tradeable items (herbs, ores, cloth, BoEs)
+-- use net AH price (optionally minus 5% AH cut) when higher than Vendor price; otherwise Vendor price.
+function Hourly:GetItemPrice(itemID, vendorOverride, qualityOverride, itemNameOverride, bindTypeOverride, itemLink)
+    if not itemID then
+        return 0, "VENDOR", 0, 0
+    end
+
+    local queryKey = itemLink or itemID
+    local name, _, quality, _, _, _, _, _, _, _, sellPrice, _, _, bindType = self.GetItemInfoCompat(queryKey)
+    if not name and queryKey ~= itemID then
+        name, _, quality, _, _, _, _, _, _, _, sellPrice, _, _, bindType = self.GetItemInfoCompat(itemID)
+    end
+    local vendor = vendorOverride
+    if vendor == nil then
+        vendor = sellPrice
+    end
+    local qual = qualityOverride
+    if qual == nil then
+        qual = quality
+    end
+    local bType = bindTypeOverride
+    if bType == nil then
+        bType = bindType
+    end
+    local resolvedName = itemNameOverride or name
+
+    local rec = self:SaveItemRecord(itemID, vendor, nil, resolvedName, qual)
+    vendor = (vendor and vendor > 0) and math.floor(vendor) or ((rec and rec.vendor) or 0)
+    qual = qual ~= nil and qual or (rec and rec.quality)
+
+    local isGray = (qual == 0)
+    local isBoP = (bType == BIND_ON_PICKUP)
+    if isGray or isBoP then
+        return vendor, "VENDOR", vendor, 0
+    end
+
+    local ahRaw = (rec and rec.ah) or 0
+    local ahSource = "AH"
+    if ahRaw <= 0 then
+        local ext = self:GetExternalAHPrice(itemID, itemLink)
+        if ext > 0 then
+            ahRaw = ext
+            ahSource = "EXTERNAL"
+        end
+    end
+
+    local ahNet = ahRaw
+    if ahRaw > 0 and self.db and self.db.settings and self.db.settings.subtractAHCut then
+        ahNet = math.floor(ahRaw * 0.95)
+    end
+
+    if ahNet > vendor then
+        return ahNet, ahSource, vendor, ahRaw
+    end
+    return vendor, "VENDOR", vendor, ahRaw
+end
+
+-- Asynchronous item info loader (handles uncached items cleanly)
+function Hourly:WithItemInfo(itemID, callback, itemLink)
+    if not itemID or not callback then return end
+
+    local queryKey = itemLink or itemID
+    local name, link, quality, _, _, _, _, _, _, icon, sellPrice, _, _, bindType = self.GetItemInfoCompat(queryKey)
+    if not name and queryKey ~= itemID then
+        name, link, quality, _, _, _, _, _, _, icon, sellPrice, _, _, bindType = self.GetItemInfoCompat(itemID)
+    end
+    if name then
+        callback(name, link or itemLink, quality, icon, sellPrice or 0, bindType)
+        return
+    end
+
+    if Item and (Item.CreateFromItemLink or Item.CreateFromItemID) then
+        local itemObj = (itemLink and Item.CreateFromItemLink) and Item:CreateFromItemLink(itemLink) or Item:CreateFromItemID(itemID)
+        itemObj:ContinueOnItemLoad(function()
+            local n, l, q, _, _, _, _, _, _, ic, sp, _, _, bt = self.GetItemInfoCompat(queryKey)
+            if not n and queryKey ~= itemID then
+                n, l, q, _, _, _, _, _, _, ic, sp, _, _, bt = self.GetItemInfoCompat(itemID)
+            end
+            callback(n, l or itemLink, q, ic, sp or 0, bt)
+        end)
+        return
+    end
+
+    if not pendingItemCallbacks[itemID] then
+        pendingItemCallbacks[itemID] = {}
+    end
+    table.insert(pendingItemCallbacks[itemID], callback)
+    if C_Item and C_Item.RequestLoadItemDataByID then
+        C_Item.RequestLoadItemDataByID(itemID)
+    end
+end
+
+function Hourly:ClearAHCache()
+    if not self.db or not self.db.prices then return end
+    for itemID, rec in pairs(self.db.prices) do
+        rec.ah = nil
+        rec.ahUpdated = nil
+        if not rec.vendor or rec.vendor <= 0 then
+            self.db.prices[itemID] = nil
+        end
+    end
+    self.db.ahMeta.lastFullScan = 0
+    self.db.ahMeta.lastAnyUpdate = 0
+    self.db.ahMeta.itemCount = 0
+    self:Print(self:L("MSG_AH_CLEARED"))
+    if self.RefreshSettingsUI then
+        self:RefreshSettingsUI()
+    end
+end
+
+-- ============================================================================
+-- Auction House Price Updating (Modern C_AuctionHouse + Legacy Fallback)
+-- ============================================================================
+
+local chunkFrame = CreateFrame("Frame")
+chunkFrame:Hide()
+
+local function FinishReplicateScan()
+    chunkFrame:Hide()
+    Hourly.ahScanInProgress = false
+
+    local updated = 0
+    if replicateMins then
+        for itemID, info in pairs(replicateMins) do
+            Hourly:SaveItemRecord(itemID, nil, info.price, info.name, info.quality)
+            updated = updated + 1
+        end
+    end
+
+    replicateMins = nil
+    replicateQueue = nil
+
+    if Hourly.db and Hourly.db.ahMeta then
+        Hourly.db.ahMeta.lastFullScan = time()
+        Hourly.db.ahMeta.lastAnyUpdate = Hourly.db.ahMeta.lastFullScan
+    end
+    local totalCached = Hourly:RecountAHItems()
+
+    if Hourly.db and Hourly.db.settings.notifyAHScan then
+        Hourly:Print(string.format(Hourly:L("MSG_AH_SCAN_DONE"), updated, totalCached))
+    end
+    if Hourly.RefreshSettingsUI then
+        Hourly:RefreshSettingsUI()
+    end
+end
+
+chunkFrame:SetScript("OnUpdate", function()
+    if not C_AuctionHouse or not C_AuctionHouse.GetReplicateItemInfo then
+        FinishReplicateScan()
+        return
+    end
+
+    local stopAt = math.min(replicateIndex + CHUNK_SIZE - 1, replicateTotal - 1)
+    for i = replicateIndex, stopAt do
+        local itemName, _, count, quality, _, _, _, _, _, buyoutPrice, _, _, _, _, itemID = C_AuctionHouse.GetReplicateItemInfo(i)
+        if itemID and buyoutPrice and buyoutPrice > 0 then
+            count = (count and count > 0) and count or 1
+            local unitPrice = math.floor(buyoutPrice / count)
+            if unitPrice > 0 then
+                local existing = replicateMins[itemID]
+                if not existing or unitPrice < existing.price then
+                    replicateMins[itemID] = {
+                        price = unitPrice,
+                        name = itemName,
+                        quality = quality,
+                    }
+                end
+            end
+        end
+    end
+
+    replicateIndex = stopAt + 1
+    if replicateIndex >= replicateTotal then
+        FinishReplicateScan()
+    end
+end)
+
+local function SchedulePassiveNotify()
+    if not Hourly.db or not Hourly.db.settings.notifyAHScan then
+        passiveUpdatedCount = 0
+        return
+    end
+    if passiveNotifyTimer and passiveNotifyTimer.Cancel then
+        passiveNotifyTimer:Cancel()
+    end
+    if C_Timer and C_Timer.NewTimer then
+        passiveNotifyTimer = C_Timer.NewTimer(3.0, function()
+            if passiveUpdatedCount > 0 then
+                local total = Hourly.db and Hourly.db.ahMeta and Hourly.db.ahMeta.itemCount or 0
+                Hourly:Print(string.format(Hourly:L("MSG_AH_PASSIVE_UPDATE"), total))
+                passiveUpdatedCount = 0
+            end
+            passiveNotifyTimer = nil
+        end)
+    end
+end
+
+local function CaptureBrowseResults()
+    if not C_AuctionHouse or not C_AuctionHouse.GetBrowseResults then return end
+    local ok, results = pcall(C_AuctionHouse.GetBrowseResults)
+    if not ok or type(results) ~= "table" then return end
+
+    local updated = 0
+    for _, res in ipairs(results) do
+        local itemID = res.itemKey and res.itemKey.itemID
+        local minPrice = res.minPrice
+        if itemID and minPrice and minPrice > 0 then
+            Hourly:SaveItemRecord(itemID, nil, minPrice)
+            updated = updated + 1
+        end
+    end
+    if updated > 0 then
+        passiveUpdatedCount = passiveUpdatedCount + updated
+        SchedulePassiveNotify()
+    end
+end
+
+local function CaptureCommodityResult(itemID)
+    if not itemID or not C_AuctionHouse or not C_AuctionHouse.GetCommoditySearchResultInfo then return end
+    local ok, info = pcall(C_AuctionHouse.GetCommoditySearchResultInfo, itemID, 1)
+    if ok and info and info.unitPrice and info.unitPrice > 0 then
+        Hourly:SaveItemRecord(itemID, nil, info.unitPrice)
+        passiveUpdatedCount = passiveUpdatedCount + 1
+        SchedulePassiveNotify()
+    end
+end
+
+local function CaptureItemSearchResult(itemKey)
+    if not itemKey or not itemKey.itemID or not C_AuctionHouse or not C_AuctionHouse.GetItemSearchResultInfo then return end
+    local ok, info = pcall(C_AuctionHouse.GetItemSearchResultInfo, itemKey, 1)
+    if ok and info and info.buyoutAmount and info.buyoutAmount > 0 then
+        Hourly:SaveItemRecord(itemKey.itemID, nil, info.buyoutAmount)
+        passiveUpdatedCount = passiveUpdatedCount + 1
+        SchedulePassiveNotify()
+    end
+end
+
+local function CaptureLegacyAuctionPage()
+    if not GetNumAuctionItems or not GetAuctionItemInfo then return end
+    local numBatch = GetNumAuctionItems("list") or 0
+    if numBatch <= 0 then return end
+
+    local pageMins = {}
+    for i = 1, numBatch do
+        local name, _, count, quality, _, _, _, _, _, buyoutPrice, _, _, _, _, _, _, itemID = GetAuctionItemInfo("list", i)
+        if itemID and buyoutPrice and buyoutPrice > 0 then
+            count = (count and count > 0) and count or 1
+            local unitPrice = math.floor(buyoutPrice / count)
+            if unitPrice > 0 then
+                local existing = pageMins[itemID]
+                if not existing or unitPrice < existing.price then
+                    pageMins[itemID] = { price = unitPrice, name = name, quality = quality }
+                end
+            end
+        end
+    end
+
+    local updated = 0
+    for itemID, info in pairs(pageMins) do
+        Hourly:SaveItemRecord(itemID, nil, info.price, info.name, info.quality)
+        updated = updated + 1
+    end
+    if updated > 0 then
+        passiveUpdatedCount = passiveUpdatedCount + updated
+        SchedulePassiveNotify()
+    end
+end
+
+function Hourly:TriggerAHScan(manual)
+    if not self.atAuctionHouse then
+        if manual then
+            self:Print(self:L("MSG_AH_NOT_OPEN"))
+        end
+        return
+    end
+    if self.ahScanInProgress then return end
+
+    if C_AuctionHouse and C_AuctionHouse.ReplicateItems then
+        local lastScan = (self.db and self.db.ahMeta and self.db.ahMeta.lastFullScan) or 0
+        local elapsed = time() - lastScan
+        if elapsed < REPLICATE_COOLDOWN then
+            if manual then
+                local minsLeft = math.ceil((REPLICATE_COOLDOWN - elapsed) / 60)
+                self:Print(string.format(self:L("MSG_AH_COOLDOWN"), minsLeft))
+            end
+            return
+        end
+
+        self.ahScanInProgress = true
+        replicateQueue = true
+        if manual or (self.db and self.db.settings.notifyAHScan) then
+            self:Print(self:L("MSG_AH_SCAN_START"))
+        end
+        local ok = pcall(C_AuctionHouse.ReplicateItems)
+        if not ok then
+            self.ahScanInProgress = false
+            replicateQueue = nil
+        end
+    elseif C_AuctionHouse and C_AuctionHouse.SendBrowseQuery then
+        pcall(C_AuctionHouse.SendBrowseQuery, {
+            searchString = "",
+            sorts = {},
+            filters = {},
+        })
+    elseif GetNumAuctionItems then
+        CaptureLegacyAuctionPage()
+    end
+end
+
+-- ============================================================================
+-- Pricing Event Frame
+-- ============================================================================
+
+local function SafeRegister(frame, eventName)
+    pcall(frame.RegisterEvent, frame, eventName)
+end
+
+function Hourly:InitPricing()
+    local f = CreateFrame("Frame")
+    SafeRegister(f, "AUCTION_HOUSE_SHOW")
+    SafeRegister(f, "AUCTION_HOUSE_CLOSED")
+    SafeRegister(f, "REPLICATE_ITEM_LIST_UPDATE")
+    SafeRegister(f, "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+    SafeRegister(f, "AUCTION_HOUSE_BROWSE_RESULTS_ADDED")
+    SafeRegister(f, "COMMODITY_SEARCH_RESULTS_UPDATED")
+    SafeRegister(f, "ITEM_SEARCH_RESULTS_UPDATED")
+    SafeRegister(f, "AUCTION_ITEM_LIST_UPDATE")
+    SafeRegister(f, "GET_ITEM_INFO_RECEIVED")
+
+    f:SetScript("OnEvent", function(_, event, arg1, arg2)
+        if event == "AUCTION_HOUSE_SHOW" then
+            Hourly.atAuctionHouse = true
+            passiveUpdatedCount = 0
+            if Hourly.db and Hourly.db.settings.autoScanAH then
+                if C_Timer and C_Timer.After then
+                    C_Timer.After(0.4, function()
+                        if Hourly.atAuctionHouse then
+                            Hourly:TriggerAHScan(false)
+                        end
+                    end)
+                else
+                    Hourly:TriggerAHScan(false)
+                end
+            end
+
+        elseif event == "AUCTION_HOUSE_CLOSED" then
+            Hourly.atAuctionHouse = false
+            if passiveUpdatedCount > 0 and Hourly.db and Hourly.db.settings.notifyAHScan then
+                if passiveNotifyTimer and passiveNotifyTimer.Cancel then
+                    passiveNotifyTimer:Cancel()
+                    passiveNotifyTimer = nil
+                end
+                local total = Hourly.db and Hourly.db.ahMeta and Hourly.db.ahMeta.itemCount or 0
+                Hourly:Print(string.format(Hourly:L("MSG_AH_PASSIVE_UPDATE"), total))
+                passiveUpdatedCount = 0
+            end
+
+        elseif event == "REPLICATE_ITEM_LIST_UPDATE" then
+            if replicateQueue and C_AuctionHouse and C_AuctionHouse.GetNumReplicateItems then
+                replicateQueue = false
+                replicateTotal = C_AuctionHouse.GetNumReplicateItems() or 0
+                replicateIndex = 0
+                replicateMins = {}
+                if replicateTotal > 0 then
+                    chunkFrame:Show()
+                else
+                    FinishReplicateScan()
+                end
+            end
+
+        elseif event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" or event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" then
+            CaptureBrowseResults()
+
+        elseif event == "COMMODITY_SEARCH_RESULTS_UPDATED" then
+            CaptureCommodityResult(arg1)
+
+        elseif event == "ITEM_SEARCH_RESULTS_UPDATED" then
+            CaptureItemSearchResult(arg1)
+
+        elseif event == "AUCTION_ITEM_LIST_UPDATE" then
+            CaptureLegacyAuctionPage()
+
+        elseif event == "GET_ITEM_INFO_RECEIVED" then
+            local itemID, success = arg1, arg2
+            if itemID and pendingItemCallbacks[itemID] then
+                local cbs = pendingItemCallbacks[itemID]
+                pendingItemCallbacks[itemID] = nil
+                if success then
+                    local n, l, q, _, _, _, _, _, _, ic, sp, _, _, bt = Hourly.GetItemInfoCompat(itemID)
+                    for _, cb in ipairs(cbs) do
+                        cb(n, l, q, ic, sp or 0, bt)
+                    end
+                end
+            end
+        end
+    end)
+end

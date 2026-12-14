@@ -1,0 +1,10 @@
+package-as: Hourly
+
+enable-nolib-creation: no
+
+ignore:
+  - .github
+  - .gitignore
+  - .pkgmeta
+  - README.md
+  - debug
