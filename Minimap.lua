@@ -36,19 +36,16 @@ function Hourly:InitMinimap()
 
     -- Dark circular backing
     local bg = btn:CreateTexture(nil, "BACKGROUND")
-    bg:SetSize(20, 20)
+    bg:SetSize(22, 22)
     bg:SetPoint("CENTER", btn, "CENTER", 0, 1)
     bg:SetTexture("Interface\\Minimap\\UI-Minimap-Background")
 
-    -- Little Gold Coin Logo Icon
+    -- Little Gold Coin Logo Icon (no SetMask — avoids invisible icon on 16001/12.0 clients)
     local icon = btn:CreateTexture(nil, "ARTWORK")
     icon:SetSize(18, 18)
     icon:SetPoint("CENTER", btn, "CENTER", 0, 1)
     icon:SetTexture(self.ICON_TEXTURE)
     icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-    if icon.SetMask then
-        pcall(icon.SetMask, icon, "Interface\\CharacterFrame\\TempPortraitAlphaMask")
-    end
 
     -- Standard Minimap Ring Overlay
     local border = btn:CreateTexture(nil, "OVERLAY")

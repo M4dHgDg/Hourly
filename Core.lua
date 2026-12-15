@@ -3,7 +3,7 @@ local addonName, Hourly = ...
 _G.Hourly = Hourly
 
 Hourly.ADDON_NAME = addonName
-Hourly.VERSION = "1.0.0"
+Hourly.VERSION = "1.0.1"
 local SESSION_RESTORE_MAX_OFFLINE = 1800 -- 30 minutes
 local SESSION_QUICK_RELOAD_SEC = 15      -- <= 15s = quick /reload (keep running)
 local lastPeriodicSnapshotTime = 0
