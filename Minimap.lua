@@ -32,26 +32,29 @@ function Hourly:InitMinimap()
     btn:SetFrameLevel(8)
     btn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
     btn:RegisterForDrag("LeftButton")
-    btn:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+    btn:SetHighlightTexture(136477) -- Interface\Minimap\UI-Minimap-ZoomButton-Highlight
+
+    -- Standard Minimap Ring Overlay (LibDBIcon-1.0 exact FileDataIDs & offsets)
+    local border = btn:CreateTexture(nil, "OVERLAY")
+    border:SetSize(53, 53)
+    border:SetTexture(136430) -- Interface\Minimap\MiniMap-TrackingBorder
+    border:SetPoint("TOPLEFT", btn, "TOPLEFT", 0, 0)
+    btn.border = border
 
     -- Dark circular backing
     local bg = btn:CreateTexture(nil, "BACKGROUND")
-    bg:SetSize(22, 22)
-    bg:SetPoint("CENTER", btn, "CENTER", 0, 1)
-    bg:SetTexture("Interface\\Minimap\\UI-Minimap-Background")
+    bg:SetSize(20, 20)
+    bg:SetTexture(136467) -- Interface\Minimap\UI-Minimap-Background
+    bg:SetPoint("TOPLEFT", btn, "TOPLEFT", 7, -5)
+    btn.background = bg
 
-    -- Little Gold Coin Logo Icon (no SetMask — avoids invisible icon on 16001/12.0 clients)
+    -- Little Gold Coin Logo Icon (FileDataID 133785 = INV_Misc_Coin_02)
     local icon = btn:CreateTexture(nil, "ARTWORK")
-    icon:SetSize(18, 18)
-    icon:SetPoint("CENTER", btn, "CENTER", 0, 1)
-    icon:SetTexture(self.ICON_TEXTURE)
-    icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-
-    -- Standard Minimap Ring Overlay
-    local border = btn:CreateTexture(nil, "OVERLAY")
-    border:SetSize(53, 53)
-    border:SetPoint("TOPLEFT", btn, "TOPLEFT", 0, 0)
-    border:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
+    icon:SetSize(17, 17)
+    icon:SetTexture(133785)
+    icon:SetTexCoord(0.05, 0.95, 0.05, 0.95)
+    icon:SetPoint("TOPLEFT", btn, "TOPLEFT", 7, -6)
+    btn.icon = icon
 
     btn:SetScript("OnDragStart", function(selfBtn)
         isDragging = true

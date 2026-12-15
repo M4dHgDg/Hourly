@@ -2,7 +2,7 @@
 ## Title: |cffffd100Hourly|r
 ## Notes: Lightweight 1-line Gold/hour, XP/min & XP/hour (TTL), Honor/hour, Reputation/hour, and All-Time Pick Pocket tracker with auto-updating AH prices, smart Auto-Pause, and Farm History.
 ## Author: M4dHgDg
-## Version: 1.0.1
+## Version: 1.0.2
 ## IconTexture: Interface\Icons\INV_Misc_Coin_02
 ## SavedVariables: HourlyDB
 ## X-Curse-Project-ID: 1875580

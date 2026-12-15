@@ -3,11 +3,11 @@ local addonName, Hourly = ...
 _G.Hourly = Hourly
 
 Hourly.ADDON_NAME = addonName
-Hourly.VERSION = "1.0.1"
+Hourly.VERSION = "1.0.2"
 local SESSION_RESTORE_MAX_OFFLINE = 1800 -- 30 minutes
 local SESSION_QUICK_RELOAD_SEC = 15      -- <= 15s = quick /reload (keep running)
 local lastPeriodicSnapshotTime = 0
-Hourly.ICON_TEXTURE = "Interface\\Icons\\INV_Misc_Coin_02"
+Hourly.ICON_TEXTURE = 133785 -- INV_Misc_Coin_02 (numeric FileDataID for 16001/12.0 compatibility)
 Hourly.GOLD_ICON = "|TInterface\\MoneyFrame\\UI-GoldIcon:11:11:0:0|t"
 Hourly.SILVER_ICON = "|TInterface\\MoneyFrame\\UI-SilverIcon:11:11:0:0|t"
 Hourly.COPPER_ICON = "|TInterface\\MoneyFrame\\UI-CopperIcon:11:11:0:0|t"
