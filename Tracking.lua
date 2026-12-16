@@ -5,7 +5,30 @@ local atMail = false
 local atTrade = false
 local atBank = false
 local atGuildBank = false
+local atTaxi = false
 local lastTransferCloseTime = 0
+
+-- Instance & Kill tracking state
+local lastInstanceName = nil
+local instanceWasReset = false
+local lastXPCombatKillTime = 0
+local lastLootedDeadGUID = nil
+local lastLootedDeadTime = 0
+local lastMobName = nil
+local lastMobTime = 0
+
+-- Gathering / Fishing & Disenchant tracking state
+local lastGatherProf = nil
+local lastGatherTime = 0
+local lastLockedBagItem = nil
+local pendingDisenchant = nil
+
+-- Bag space warning state
+local bagWarningActive = false
+local lastKnownFreeBags = nil
+
+-- Trade Tip tracking state (Enchanting / Lockpicking / Portals / Conjured Water)
+local tradeSnapshot = nil
 
 local lastMoney = 0
 local lastXP = 0
@@ -33,6 +56,21 @@ local recentPlayerMoneyTime = 0
 
 -- Rogue Pick Pocket & Junkbox tracking
 local PICK_POCKET_SPELL_ID = 921
+local DISENCHANT_SPELL_ID = 13262
+local GATHER_SPELL_IDS = {
+    -- Mining
+    [2575] = "mining", [2576] = "mining", [3564] = "mining", [10248] = "mining",
+    [29354] = "mining", [50310] = "mining", [74517] = "mining", [102161] = "mining", [158754] = "mining",
+    -- Herbalism
+    [2366] = "herbalism", [2368] = "herbalism", [3570] = "herbalism", [11993] = "herbalism",
+    [28695] = "herbalism", [50300] = "herbalism", [74519] = "herbalism",
+    -- Skinning
+    [8613] = "skinning", [8617] = "skinning", [8618] = "skinning", [10768] = "skinning",
+    [32678] = "skinning", [50305] = "skinning", [74522] = "skinning",
+    -- Fishing
+    [7620] = "fishing", [7731] = "fishing", [7732] = "fishing", [18248] = "fishing",
+    [33095] = "fishing", [51294] = "fishing", [131474] = "fishing",
+}
 local lastPickPocketCastTime = 0
 local lastPickPocketBoxOpenTime = 0
 
@@ -57,6 +95,8 @@ end
 local lootPatterns = {}
 local honorPatterns = {}
 local repPatterns = {}
+local killXPPatterns = {}
+local instanceResetPattern = nil
 
 local function InitPatterns()
     lootPatterns = {}
@@ -114,6 +154,23 @@ local function InitPatterns()
     if #repPatterns == 0 then
         table.insert(repPatterns, "^Your reputation with (.+) has increased by (%d+)%.$")
     end
+
+    killXPPatterns = {}
+    local xpGlobals = {
+        COMBATLOG_XPGAIN_FIRSTPERSON,
+        COMBATLOG_XPGAIN_FIRSTPERSON_GROUP,
+        COMBATLOG_XPGAIN_FIRSTPERSON_RAID,
+        COMBATLOG_XPGAIN_EXHAUSTION1,
+        COMBATLOG_XPGAIN_EXHAUSTION2,
+    }
+    for _, gStr in ipairs(xpGlobals) do
+        local pat = BuildPattern(gStr)
+        if pat then
+            table.insert(killXPPatterns, pat)
+        end
+    end
+
+    instanceResetPattern = BuildPattern(INSTANCE_RESET_SUCCESS) or "^(.+) has been reset%.$"
 end
 
 local function DebugPP(msg)
@@ -151,13 +208,8 @@ local function IsPickPocketContext()
     return ((now - lastPickPocketCastTime) <= 3.5) or ((now - lastPickPocketBoxOpenTime) <= 3.5)
 end
 
-local function IsPickPocketSpell(spellID)
-    if not spellID or Hourly.IsSecret(spellID) then
-        return false
-    end
-    if spellID == PICK_POCKET_SPELL_ID then
-        return true
-    end
+local function GetSpellNameSafe(spellID)
+    if not spellID or Hourly.IsSecret(spellID) then return nil end
     local name
     if C_Spell and C_Spell.GetSpellInfo then
         local ok, info = pcall(C_Spell.GetSpellInfo, spellID)
@@ -166,7 +218,80 @@ local function IsPickPocketSpell(spellID)
         local ok, n = pcall(GetSpellInfo, spellID)
         if ok then name = n end
     end
-    return name and (not Hourly.IsSecret(name)) and string.lower(name) == "pick pocket"
+    if name and not Hourly.IsSecret(name) then
+        return name
+    end
+    return nil
+end
+
+local function IsPickPocketSpell(spellID)
+    if not spellID or Hourly.IsSecret(spellID) then
+        return false
+    end
+    if spellID == PICK_POCKET_SPELL_ID then
+        return true
+    end
+    local name = GetSpellNameSafe(spellID)
+    return name and string.lower(name) == "pick pocket"
+end
+
+local function IsDisenchantSpell(spellID)
+    if not spellID or Hourly.IsSecret(spellID) then return false end
+    if spellID == DISENCHANT_SPELL_ID then return true end
+    local name = GetSpellNameSafe(spellID)
+    return name and string.lower(name) == "disenchant"
+end
+
+local function GetGatheringProfFromSpell(spellID)
+    if not spellID or Hourly.IsSecret(spellID) then return nil end
+    if GATHER_SPELL_IDS[spellID] then
+        return GATHER_SPELL_IDS[spellID]
+    end
+    local name = GetSpellNameSafe(spellID)
+    if not name then return nil end
+    local low = string.lower(name)
+    if low == "mining" then return "mining" end
+    if low == "herb gathering" or low == "herbalism" then return "herbalism" end
+    if low == "skinning" then return "skinning" end
+    if low == "fishing" then return "fishing" end
+    return nil
+end
+
+local function CommitPendingDisenchant()
+    if not pendingDisenchant or pendingDisenchant.committed then return end
+    pendingDisenchant.committed = true
+    local inp = pendingDisenchant.inputValue or 0
+    local out = pendingDisenchant.outputValue or 0
+    pendingDisenchant = nil
+    if out > 0 then
+        Hourly:RecordDisenchant(inp, out)
+    end
+end
+
+local function BeginDisenchantWindow()
+    if not Hourly.db or not Hourly.db.settings.trackDisenchant then return end
+    CommitPendingDisenchant()
+
+    local now = GetTime()
+    local src = lastLockedBagItem
+    local inputValue = 0
+    if src and src.itemID and (now - (src.time or 0)) <= 6.0 then
+        local name, link, quality, _, _, _, _, _, _, _, sellPrice, _, _, bindType = Hourly.GetItemInfoCompat(src.link or src.itemID)
+        if not name then
+            name, link, quality, _, _, _, _, _, _, _, sellPrice, _, _, bindType = Hourly.GetItemInfoCompat(src.itemID)
+        end
+        local unitPrice = Hourly:GetItemPrice(src.itemID, sellPrice or 0, quality, name, bindType, link or src.link)
+        inputValue = unitPrice or 0
+        -- If this disenchanted item was looted in the current session, deduct it so only the dust/shard counts!
+        Hourly:DeductDeletedItem(src.itemID, 1)
+    end
+
+    pendingDisenchant = {
+        inputValue = inputValue,
+        outputValue = 0,
+        time = now,
+        committed = false,
+    }
 end
 
 local function CheckIfPickPocketContainer(itemID)
@@ -316,12 +441,39 @@ local function HandleLootMessage(msg)
     if count < 1 then count = 1 end
 
     lastLootActivityTime = GetTime()
+    local now = lastLootActivityTime
     local fromPP = IsPickPocketContext()
+    local gatherProf = (lastGatherProf and (now - lastGatherTime) <= 4.5) and lastGatherProf or nil
+    if not gatherProf and IsFishingLoot and IsFishingLoot() then
+        gatherProf = "fishing"
+    end
+    local activeDE = (pendingDisenchant and not pendingDisenchant.committed and (now - pendingDisenchant.time) <= 3.5) and pendingDisenchant or nil
+    local dropMobName = (not fromPP and not gatherProf and not activeDE and lastMobName and (now - lastMobTime) <= 8.0) and lastMobName or nil
+
     DebugPP("CHAT_MSG_LOOT itemID=" .. tostring(itemID) .. " x" .. tostring(count) .. " | fromPP=" .. tostring(fromPP))
 
     Hourly:WithItemInfo(itemID, function(name, link, quality, icon, sellPrice, bindType)
         local unitPrice, source = Hourly:GetItemPrice(itemID, sellPrice, quality, name, bindType, link or itemLink)
+        local totalValue = (unitPrice or 0) * count
         Hourly:AddLootedItem(itemID, link or itemLink, count, unitPrice, source, name, icon, quality, fromPP)
+
+        if gatherProf then
+            Hourly:AddGatheringLoot(gatherProf, count, totalValue)
+        end
+        if activeDE and not activeDE.committed then
+            activeDE.outputValue = (activeDE.outputValue or 0) + totalValue
+            if not activeDE.timerScheduled then
+                activeDE.timerScheduled = true
+                if C_Timer and C_Timer.After then
+                    C_Timer.After(0.6, CommitPendingDisenchant)
+                else
+                    CommitPendingDisenchant()
+                end
+            end
+        end
+        if dropMobName then
+            Hourly:RecordMobDrop(dropMobName, itemID, count)
+        end
 
         -- If this item is an openable container (clam, strongbox, lockbox, junkbox, satchel),
         -- remember its recorded value so we can auto-deduct it if the player opens it.
@@ -430,8 +582,41 @@ local function OnDeleteCursorItem()
     end
 end
 
+local function CheckBagSpaceWarning()
+    if not Hourly.db then return end
+    local free = Hourly:GetFreeBagSlots()
+    if free == nil then return end
+
+    local changed = (lastKnownFreeBags ~= free)
+    lastKnownFreeBags = free
+
+    local s = Hourly.db.settings
+    if s.showBagWarning then
+        local thresh = math.max(1, math.floor(tonumber(s.bagWarningThreshold) or 3))
+        if free <= thresh then
+            if not bagWarningActive then
+                bagWarningActive = true
+                Hourly:Print(string.format(Hourly:L("MSG_BAG_LOW"), free))
+                if s.bagWarningSound and PlaySound then
+                    local sid = (SOUNDKIT and SOUNDKIT.RAID_WARNING) or 8959
+                    pcall(PlaySound, sid, "Master")
+                end
+            end
+        else
+            bagWarningActive = false
+        end
+    else
+        bagWarningActive = false
+    end
+
+    if changed and Hourly.UpdateDisplay then
+        Hourly:UpdateDisplay()
+    end
+end
+
 local function HandleBagUpdate()
     ProcessPendingDeletedItems()
+    CheckBagSpaceWarning()
 
     local openables = Hourly.session and Hourly.session.openables
     if not openables then return end
@@ -468,7 +653,16 @@ local function HandleMoneyChange()
     local delta = current - lastMoney
     lastMoney = current
 
-    if delta <= 0 then return end
+    if delta < 0 then
+        -- Track repair, vendor purchase, and flight path expenses for Net Profit mode
+        local isExpense = atMerchant or atTaxi or (Hourly.IsPlayerFlying and Hourly:IsPlayerFlying())
+            or IsFrameVisibleSafe(MerchantFrame) or IsFrameVisibleSafe(TaxiFrame)
+        if isExpense then
+            Hourly:AddExpense(-delta)
+        end
+        return
+    end
+    if delta == 0 then return end
     if IsTransferWindowOpen() then return end
 
     local now = GetTime()
@@ -490,14 +684,26 @@ end
 
 local function HandleItemLockChanged(bag, slot)
     if not bag or not slot then return end
-    local itemID
-    if C_Container and C_Container.GetContainerItemID then
+    local itemID, itemLink
+    if C_Container and C_Container.GetContainerItemInfo then
+        local ok, info = pcall(C_Container.GetContainerItemInfo, bag, slot)
+        if ok and info then
+            itemID = info.itemID
+            itemLink = info.hyperlink
+        end
+    end
+    if not itemID and C_Container and C_Container.GetContainerItemID then
         local ok, id = pcall(C_Container.GetContainerItemID, bag, slot)
         if ok then itemID = id end
-    elseif GetContainerItemID then
+    elseif not itemID and GetContainerItemID then
         itemID = GetContainerItemID(bag, slot)
     end
-    if itemID then
+    if itemID and not Hourly.IsSecret(itemID) then
+        lastLockedBagItem = {
+            itemID = itemID,
+            link = (itemLink and not Hourly.IsSecret(itemLink)) and itemLink or nil,
+            time = GetTime(),
+        }
         CheckIfPickPocketContainer(itemID)
     end
 end
@@ -636,6 +842,199 @@ local function HandlePlayerFlags(unit)
     Hourly:CheckAutoPause()
 end
 
+local function HandleCombatXPGain(msg)
+    if not msg or Hourly.IsSecret(msg) then return end
+    local xp = nil
+    for _, pat in ipairs(killXPPatterns) do
+        local caps = { msg:match(pat) }
+        for i = #caps, 1, -1 do
+            local n = tonumber(caps[i])
+            if n and n > 0 then
+                xp = n
+                break
+            end
+        end
+        if xp then break end
+    end
+    if not xp then
+        xp = tonumber(msg:match("gain (%d+) experience"))
+    end
+    if xp and xp > 0 then
+        local mobName = msg:match("^(.-)%s+dies")
+        if mobName and mobName ~= "" then
+            lastMobName = mobName
+            lastMobTime = GetTime()
+        end
+        lastXPCombatKillTime = GetTime()
+        Hourly:AddKill(xp, mobName)
+    end
+end
+
+local function CheckDeadMobLootKill()
+    local now = GetTime()
+    if not UnitExists or not UnitIsDead or not UnitIsFriend then return end
+
+    local okEx, exists = pcall(UnitExists, "target")
+    if not okEx or not exists or Hourly.IsSecret(exists) then return end
+    local okDead, isDead = pcall(UnitIsDead, "target")
+    local okFriend, isFriend = pcall(UnitIsFriend, "player", "target")
+    if not okDead or not isDead or (okFriend and isFriend) then return end
+
+    -- Always capture the looted corpse's mob name for Mob Tooltip drop rate tracking!
+    local mobName = nil
+    if UnitName then
+        local okN, n = pcall(UnitName, "target")
+        if okN and n and not Hourly.IsSecret(n) and n ~= "" then
+            mobName = n
+            lastMobName = mobName
+            lastMobTime = now
+        end
+    end
+
+    -- If CHAT_MSG_COMBAT_XP_GAIN already counted this kill within 4s, skip duplicate kill increment
+    if (now - lastXPCombatKillTime) <= 4.0 then return end
+
+    local guid = UnitGUID and select(2, pcall(UnitGUID, "target"))
+    if guid and not Hourly.IsSecret(guid) then
+        if guid == lastLootedDeadGUID then return end
+        lastLootedDeadGUID = guid
+        Hourly:AddKill(0, mobName)
+    elseif (now - lastLootedDeadTime) > 1.5 then
+        lastLootedDeadTime = now
+        Hourly:AddKill(0, mobName)
+    end
+end
+
+local function CheckInstanceState()
+    if not IsInInstance then return end
+    local inInstance, instanceType = IsInInstance()
+    if inInstance and (instanceType == "party" or instanceType == "raid") then
+        local name = (GetInstanceInfo and GetInstanceInfo()) or (GetRealZoneText and GetRealZoneText()) or "Instance"
+        if instanceWasReset or name ~= lastInstanceName then
+            lastInstanceName = name
+            instanceWasReset = false
+            Hourly:RecordInstanceEntry(name)
+        end
+    else
+        if lastInstanceName ~= nil then
+            lastInstanceName = nil
+            Hourly:ClearCurrentInstance()
+        end
+    end
+end
+
+local function HandleSystemMessage(msg)
+    if not msg or Hourly.IsSecret(msg) then return end
+    if instanceResetPattern and msg:match(instanceResetPattern) then
+        instanceWasReset = true
+        lastInstanceName = nil
+    end
+end
+
+local function IsConjuredItem(itemLink)
+    if not itemLink or Hourly.IsSecret(itemLink) then return false end
+    local itemID = tonumber(itemLink:match("item:(%d+)"))
+    if not itemID then return false end
+    if C_TooltipInfo and C_TooltipInfo.GetItemByID then
+        local ok, data = pcall(C_TooltipInfo.GetItemByID, itemID)
+        if ok and data and data.lines then
+            local conjText = (ITEM_CONJURED and string.lower(ITEM_CONJURED)) or "conjured item"
+            for _, line in ipairs(data.lines) do
+                local lt = line.leftText
+                if lt and not Hourly.IsSecret(lt) and string.lower(lt):find(conjText, 1, true) then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function SnapshotTradeState()
+    if not atTrade then return end
+    local targetMoney = (GetTargetTradeMoney and tonumber(GetTargetTradeMoney())) or 0
+    local playerMoney = (GetPlayerTradeMoney and tonumber(GetPlayerTradeMoney())) or 0
+
+    -- Slot 7 ("Will not be traded") is exclusively used for Enchanting & Rogue Pick Lock!
+    local hasSlot7 = false
+    if GetTradeTargetItemInfo then
+        local ok, name7 = pcall(GetTradeTargetItemInfo, 7)
+        if ok and name7 and not Hourly.IsSecret(name7) and name7 ~= "" then
+            hasSlot7 = true
+        end
+    end
+
+    local targetHasItems = false
+    if GetTradeTargetItemInfo then
+        for slot = 1, 6 do
+            local ok, name = pcall(GetTradeTargetItemInfo, slot)
+            if ok and name and not Hourly.IsSecret(name) and name ~= "" then
+                targetHasItems = true
+                break
+            end
+        end
+    end
+
+    local playerHasNonConjured = false
+    if GetTradePlayerItemInfo then
+        for slot = 1, 6 do
+            local ok, name = pcall(GetTradePlayerItemInfo, slot)
+            if ok and name and not Hourly.IsSecret(name) and name ~= "" then
+                local link = GetTradePlayerItemLink and select(2, pcall(GetTradePlayerItemLink, slot))
+                if not IsConjuredItem(link) then
+                    playerHasNonConjured = true
+                    break
+                end
+            end
+        end
+    end
+
+    local targetName = ""
+    if UnitName then
+        local okN, n = pcall(UnitName, "npc")
+        if okN and n and not Hourly.IsSecret(n) then targetName = n end
+    end
+
+    tradeSnapshot = {
+        targetMoney = targetMoney,
+        playerMoney = playerMoney,
+        hasSlot7 = hasSlot7,
+        targetHasItems = targetHasItems,
+        playerHasNonConjured = playerHasNonConjured,
+        targetName = targetName,
+        lastUpdated = GetTime(),
+    }
+end
+
+local function HandleUIInfoMessage(arg1, arg2)
+    local msg = (type(arg2) == "string") and arg2 or arg1
+    if type(msg) ~= "string" or Hourly.IsSecret(msg) then return end
+
+    local completeText = ERR_TRADE_COMPLETE or "Trade complete."
+    if msg ~= completeText then return end
+    if not tradeSnapshot or not Hourly.db or not Hourly.db.settings.trackTips then
+        tradeSnapshot = nil
+        return
+    end
+
+    local snap = tradeSnapshot
+    tradeSnapshot = nil
+
+    if (GetTime() - (snap.lastUpdated or 0)) > 15.0 then return end
+    if snap.targetMoney <= 0 or snap.playerMoney > 0 then return end
+
+    local maxGold = tonumber(Hourly.db.settings.tipMaxGold) or 50
+    if maxGold > 0 and snap.targetMoney > (maxGold * 10000) then
+        return
+    end
+
+    if snap.hasSlot7 then
+        Hourly:RecordTip(snap.targetMoney, true, snap.targetName)
+    elseif (not snap.targetHasItems) and (not snap.playerHasNonConjured) then
+        Hourly:RecordTip(snap.targetMoney, false, snap.targetName)
+    end
+end
+
 -- ============================================================================
 -- Initialization
 -- ============================================================================
@@ -667,6 +1066,8 @@ function Hourly:InitTracking()
     SafeRegister(f, "PLAYER_LEVEL_UP")
     SafeRegister(f, "CHAT_MSG_COMBAT_HONOR_GAIN")
     SafeRegister(f, "CHAT_MSG_COMBAT_FACTION_CHANGE")
+    SafeRegister(f, "CHAT_MSG_COMBAT_XP_GAIN")
+    SafeRegister(f, "CHAT_MSG_SYSTEM")
     SafeRegister(f, "CURRENCY_DISPLAY_UPDATE")
     SafeRegister(f, "PLAYER_PVP_KILLS_CHANGED")
     SafeRegister(f, "UPDATE_BATTLEFIELD_SCORE")
@@ -682,10 +1083,17 @@ function Hourly:InitTracking()
     SafeRegister(f, "MAIL_CLOSED")
     SafeRegister(f, "TRADE_SHOW")
     SafeRegister(f, "TRADE_CLOSED")
+    SafeRegister(f, "TRADE_MONEY_CHANGED")
+    SafeRegister(f, "TRADE_PLAYER_ITEM_CHANGED")
+    SafeRegister(f, "TRADE_TARGET_ITEM_CHANGED")
+    SafeRegister(f, "TRADE_ACCEPT_UPDATE")
+    SafeRegister(f, "UI_INFO_MESSAGE")
     SafeRegister(f, "BANKFRAME_OPENED")
     SafeRegister(f, "BANKFRAME_CLOSED")
     SafeRegister(f, "GUILDBANKFRAME_OPENED")
     SafeRegister(f, "GUILDBANKFRAME_CLOSED")
+    SafeRegister(f, "TAXIMAP_OPENED")
+    SafeRegister(f, "TAXIMAP_CLOSED")
 
     -- Detect right-clicking a Pick Pocketed Junkbox & deleting items from cursor
     if hooksecurefunc then
@@ -728,10 +1136,20 @@ function Hourly:InitTracking()
                 local sec3 = Hourly.IsSecret(arg3)
                 DebugPP("SPELLCAST_SUCCEEDED unit=" .. tostring(arg1) .. " arg2=" .. tostring(arg2) .. " arg3=" .. (sec3 and "<SECRET>" or tostring(arg3)))
             end
-            if arg1 == "player" and IsPickPocketSpell(arg3) then
-                lastPickPocketCastTime = GetTime()
-                Hourly:MarkActivity()
-                DebugPP("Pick Pocket MATCHED! spellID=" .. tostring(arg3))
+            if arg1 == "player" then
+                if IsPickPocketSpell(arg3) then
+                    lastPickPocketCastTime = GetTime()
+                    Hourly:MarkActivity()
+                    DebugPP("Pick Pocket MATCHED! spellID=" .. tostring(arg3))
+                elseif IsDisenchantSpell(arg3) then
+                    BeginDisenchantWindow()
+                else
+                    local prof = GetGatheringProfFromSpell(arg3)
+                    if prof then
+                        lastGatherProf = prof
+                        lastGatherTime = GetTime()
+                    end
+                end
             end
         elseif event == "ITEM_LOCK_CHANGED" then
             HandleItemLockChanged(arg1, arg2)
@@ -739,6 +1157,14 @@ function Hourly:InitTracking()
             SnapshotCursorItem(nil)
         elseif event == "LOOT_OPENED" or event == "LOOT_READY" or event == "LOOT_CLOSED" then
             lastLootActivityTime = GetTime()
+            if event == "LOOT_OPENED" then
+                if IsFishingLoot and IsFishingLoot() then
+                    lastGatherProf = "fishing"
+                    lastGatherTime = GetTime()
+                else
+                    CheckDeadMobLootKill()
+                end
+            end
             if Hourly.debugPP then
                 local numLoot = GetNumLootItems and GetNumLootItems() or 0
                 DebugPP(event .. " numLoot=" .. tostring(numLoot) .. " | isPP=" .. tostring(IsPickPocketContext()))
@@ -753,6 +1179,10 @@ function Hourly:InitTracking()
             HandleHonorChat(arg1)
         elseif event == "CHAT_MSG_COMBAT_FACTION_CHANGE" then
             HandleReputationChat(arg1)
+        elseif event == "CHAT_MSG_COMBAT_XP_GAIN" then
+            HandleCombatXPGain(arg1)
+        elseif event == "CHAT_MSG_SYSTEM" then
+            HandleSystemMessage(arg1)
         elseif event == "CURRENCY_DISPLAY_UPDATE" then
             HandleCurrencyUpdate(arg1)
         elseif event == "PLAYER_PVP_KILLS_CHANGED" or event == "UPDATE_BATTLEFIELD_SCORE" then
@@ -762,6 +1192,7 @@ function Hourly:InitTracking()
         elseif event == "ZONE_CHANGED_NEW_AREA" or event == "ZONE_CHANGED" then
             if event == "ZONE_CHANGED_NEW_AREA" then
                 ClearStaleTransferFlags()
+                CheckInstanceState()
             end
             Hourly:CheckAutoPause()
         elseif event == "PLAYER_ENTERING_WORLD" then
@@ -769,6 +1200,7 @@ function Hourly:InitTracking()
             if lastMoney == 0 and GetMoney then
                 lastMoney = GetMoney() or 0
             end
+            CheckInstanceState()
             Hourly:CheckAutoPause()
         elseif event == "PLAYER_REGEN_DISABLED" then
             ClearStaleTransferFlags()
@@ -787,7 +1219,17 @@ function Hourly:InitTracking()
             lastMoney = (GetMoney and GetMoney()) or lastMoney
         elseif event == "TRADE_SHOW" then
             atTrade = true
+            SnapshotTradeState()
+        elseif event == "TRADE_MONEY_CHANGED"
+            or event == "TRADE_PLAYER_ITEM_CHANGED"
+            or event == "TRADE_TARGET_ITEM_CHANGED"
+            or event == "TRADE_ACCEPT_UPDATE"
+        then
+            SnapshotTradeState()
+        elseif event == "UI_INFO_MESSAGE" then
+            HandleUIInfoMessage(arg1, arg2)
         elseif event == "TRADE_CLOSED" then
+            SnapshotTradeState()
             atTrade = false
             lastTransferCloseTime = GetTime()
             lastMoney = (GetMoney and GetMoney()) or lastMoney
@@ -803,6 +1245,10 @@ function Hourly:InitTracking()
             atGuildBank = false
             lastTransferCloseTime = GetTime()
             lastMoney = (GetMoney and GetMoney()) or lastMoney
+        elseif event == "TAXIMAP_OPENED" then
+            atTaxi = true
+        elseif event == "TAXIMAP_CLOSED" then
+            atTaxi = false
         end
     end)
 end

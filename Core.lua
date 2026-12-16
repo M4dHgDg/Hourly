@@ -3,7 +3,7 @@ local addonName, Hourly = ...
 _G.Hourly = Hourly
 
 Hourly.ADDON_NAME = addonName
-Hourly.VERSION = "1.0.2"
+Hourly.VERSION = "1.1.0"
 local SESSION_RESTORE_MAX_OFFLINE = 1800 -- 30 minutes
 local SESSION_QUICK_RELOAD_SEC = 15      -- <= 15s = quick /reload (keep running)
 local lastPeriodicSnapshotTime = 0
@@ -22,12 +22,37 @@ Hourly.DEFAULTS = {
         showHonorPerHour = false,
         showRepPerHour = false,
         showPickPocketTotal = false,
+        showKillsToLevel = false,
+        showKillsInTooltip = true,
+        showInstanceLockout = false,
+        showGoalOnBar = false,
+        showPinnedItemOnBar = true,
+        showMobTooltipDropRate = true,
+        pinnedItemID = 0,
+        pinnedItemName = "",
+        pinnedItemIcon = 0,
+        pinnedItemLink = "",
+        trackGathering = true,
+        trackDisenchant = true,
+        trackTips = true,
+        showTipsOnBar = false,
+        tipMaxGold = 50,
+        showBagWarning = true,
+        bagWarningThreshold = 3,
+        bagWarningSound = true,
 
-        -- Pricing & AH
+        -- Pricing, Tooltip & Alerts
         subtractAHCut = true, -- Subtract 5% AH cut for realistic net G/h
         includeRawGold = true,
+        deductExpenses = false,
+        showItemTooltipPrices = true,
         autoScanAH = true,
         notifyAHScan = true,
+        bigDropAlert = true,
+        bigDropThresholdGold = 5,
+        bigDropSound = true,
+
+        -- Session, Auto-Pause & Goals
         autoStart = true,
         autoPauseAFK = true,
         idlePauseMinutes = 2,
@@ -35,12 +60,21 @@ Hourly.DEFAULTS = {
         autoPauseFlying = false,
         autoSaveOnReset = true,
         restoreSession = true,
+        trackInstances = true,
+        goalType = "none", -- "none" | "gold" | "honor"
+        goalAmount = 100,
+        goalSound = true,
 
         -- UI & Appearance
+        theme = "classic", -- "classic" | "dark" | "transparent"
         showBar = true,
         locked = false,
         showMinimap = true,
         minimapAngle = 220,
+        minimap = {
+            hide = false,
+            minimapPos = 220,
+        },
         scale = 1.0,
         bgAlpha = 0.78,
         point = { "CENTER", "UIParent", "CENTER", 0, 180 },
@@ -61,7 +95,13 @@ Hourly.DEFAULTS = {
     },
     history = {},
     pickPocketByChar = {},
+    tipsByChar = {},
+    gatheringByChar = {},
+    disenchantByChar = {},
+    recordsByChar = {},
+    mobStats = {},
     activeSessionByChar = {},
+    instanceLockouts = {},
     debugLog = {},
 }
 
@@ -174,6 +214,32 @@ function Hourly:FormatMoney(copper, compact)
         end
     else
         return string.format("%s|cffeda55f%d|r%s", sign, cop, self.COPPER_ICON)
+    end
+end
+
+-- Plain text money formatting (no |T texture escapes — safe for SendChatMessage!)
+function Hourly:FormatMoneyPlain(copper)
+    copper = math.floor(tonumber(copper) or 0)
+    local negative = copper < 0
+    if negative then copper = -copper end
+
+    local gold = math.floor(copper / 10000)
+    local silver = math.floor((copper % 10000) / 100)
+    local cop = copper % 100
+    local sign = negative and "-" or ""
+
+    if gold > 0 then
+        if silver > 0 then
+            return string.format("%s%dg %ds", sign, gold, silver)
+        end
+        return string.format("%s%dg", sign, gold)
+    elseif silver > 0 then
+        if cop > 0 then
+            return string.format("%s%ds %dc", sign, silver, cop)
+        end
+        return string.format("%s%ds", sign, silver)
+    else
+        return string.format("%s%dc", sign, cop)
     end
 end
 
@@ -345,17 +411,25 @@ Hourly.session = {
     rawGold = 0,
     ahLootGold = 0,
     vendorLootGold = 0,
+    expenses = 0,
     pickPocketCoins = 0,
     pickPocketLoot = 0,
     ahItemsCount = 0,
     vendorItemsCount = 0,
     itemsLooted = 0,
+    kills = 0,
+    xpKills = 0,
+    killXP = 0,
     xpGained = 0,
     honorGained = 0,
     repGained = 0,
     repByFaction = {},
     lootLog = {},
     openables = {},
+    goalReachedFired = false,
+    currentInstanceName = nil,
+    currentInstanceStart = 0,
+    instanceRunsCount = 0,
 }
 
 function Hourly:GetElapsedSeconds()
@@ -551,17 +625,23 @@ function Hourly:ResetSession(silent, skipAutoSave)
     s.rawGold = 0
     s.ahLootGold = 0
     s.vendorLootGold = 0
+    s.expenses = 0
     s.pickPocketCoins = 0
     s.pickPocketLoot = 0
     s.ahItemsCount = 0
     s.vendorItemsCount = 0
     s.itemsLooted = 0
+    s.kills = 0
+    s.xpKills = 0
+    s.killXP = 0
     s.xpGained = 0
     s.honorGained = 0
     s.repGained = 0
     s.repByFaction = {}
     s.lootLog = {}
     s.openables = {}
+    s.goalReachedFired = false
+    s.instanceRunsCount = 0
 
     self:ClearActiveSessionSnapshot()
 
@@ -648,11 +728,39 @@ function Hourly:AddRawGold(copper, fromPickPocket)
     if fromPickPocket then
         self.session.pickPocketCoins = self.session.pickPocketCoins + copper
     end
+    self:AddRecordGold(copper)
+    self:CheckGoalProgress()
     if self.UpdateDisplay then
         self:UpdateDisplay()
     end
     if self.RefreshLootLog then
         self:RefreshLootLog()
+    end
+end
+
+function Hourly:AddExpense(copper)
+    if not copper or copper <= 0 then return end
+    if not self.session.started or self.session.paused then return end
+
+    self.session.expenses = (self.session.expenses or 0) + math.floor(copper)
+    if self.UpdateDisplay then
+        self:UpdateDisplay()
+    end
+end
+
+function Hourly:AddKill(xpAmount, mobName)
+    if not self:EnsureSessionStarted() then return end
+    self.session.kills = (self.session.kills or 0) + 1
+    if xpAmount and xpAmount > 0 then
+        self.session.xpKills = (self.session.xpKills or 0) + 1
+        self.session.killXP = (self.session.killXP or 0) + xpAmount
+    end
+    self:AddRecordKill()
+    if mobName and mobName ~= "" then
+        self:RecordMobKill(mobName)
+    end
+    if self.UpdateDisplay then
+        self:UpdateDisplay()
     end
 end
 
@@ -729,6 +837,23 @@ function Hourly:AddLootedItem(itemID, link, count, unitPrice, source, itemName, 
             table.remove(self.session.lootLog)
         end
     end
+
+    -- Update Hall of Fame lifetime gold & Best Drop Ever
+    if totalValue > 0 then
+        self:AddRecordGold(totalValue)
+        self:CheckBestDropRecord(itemID, itemName, link, itemIcon, unitPrice, count)
+    end
+
+    -- Trigger Big Drop alert if value meets threshold
+    local cfg = self.db and self.db.settings
+    if cfg and cfg.bigDropAlert then
+        local thresholdCopper = math.max(1, tonumber(cfg.bigDropThresholdGold) or 5) * 10000
+        if totalValue >= thresholdCopper and self.ShowBigDropAlert then
+            self:ShowBigDropAlert(link or itemName, itemIcon, totalValue, source, count)
+        end
+    end
+
+    self:CheckGoalProgress()
 
     if self.UpdateDisplay then
         self:UpdateDisplay()
@@ -887,6 +1012,454 @@ function Hourly:DeductDeletedItem(itemID, count)
     return toRemove
 end
 
+-- ============================================================================
+-- Pinned Target Item Watch + Mob Drop Rate Stats
+-- ============================================================================
+
+function Hourly:SetPinnedItem(itemID, name, icon, link, silent)
+    if not self.db or not itemID or itemID <= 0 then return false end
+    local s = self.db.settings
+    local n, l, _, _, _, _, _, _, _, ic = self.GetItemInfoCompat(link or itemID)
+    if not n then
+        n, l, _, _, _, _, _, _, _, ic = self.GetItemInfoCompat(itemID)
+    end
+    local rec = self.db.prices and self.db.prices[itemID]
+
+    s.pinnedItemID = itemID
+    s.pinnedItemName = n or name or (rec and rec.name) or ("Item #" .. tostring(itemID))
+    s.pinnedItemIcon = ic or icon or self.ICON_TEXTURE
+    s.pinnedItemLink = l or link or s.pinnedItemName
+
+    if not silent then
+        self:Print(string.format(self:L("MSG_ITEM_PINNED"), s.pinnedItemLink or s.pinnedItemName))
+    end
+    if self.UpdateDisplay then self:UpdateDisplay() end
+    if self.RefreshLootLog then self:RefreshLootLog() end
+    if self.RefreshSettingsUI then self:RefreshSettingsUI() end
+    return true
+end
+
+function Hourly:ClearPinnedItem(silent)
+    if not self.db then return end
+    local s = self.db.settings
+    s.pinnedItemID = 0
+    s.pinnedItemName = ""
+    s.pinnedItemIcon = 0
+    s.pinnedItemLink = ""
+    if not silent then
+        self:Print(self:L("MSG_ITEM_UNPINNED"))
+    end
+    if self.UpdateDisplay then self:UpdateDisplay() end
+    if self.RefreshLootLog then self:RefreshLootLog() end
+    if self.RefreshSettingsUI then self:RefreshSettingsUI() end
+end
+
+function Hourly:PinItemByQuery(query)
+    if not query or query == "" then return false end
+    local trimmed = strtrim and strtrim(query) or query:match("^%s*(.-)%s*$")
+    if trimmed == "" then return false end
+
+    -- 1) Item link?
+    local linkID = tonumber(trimmed:match("item:(%d+)"))
+    if linkID then
+        return self:SetPinnedItem(linkID, nil, nil, trimmed, false)
+    end
+
+    -- 2) Numeric Item ID?
+    local numID = tonumber(trimmed)
+    if numID and numID > 0 then
+        return self:SetPinnedItem(math.floor(numID), nil, nil, nil, false)
+    end
+
+    -- 3) Search current session lootLog, history itemCounts, AH cache, or WoW item cache by name
+    local qLow = string.lower(trimmed)
+    for _, e in ipairs(self.session.lootLog or {}) do
+        if e.name and string.lower(e.name):find(qLow, 1, true) then
+            return self:SetPinnedItem(e.itemID, e.name, e.icon, e.link, false)
+        end
+    end
+    for _, run in ipairs((self.db and self.db.history) or {}) do
+        if type(run.itemCounts) == "table" then
+            for id, info in pairs(run.itemCounts) do
+                if info.name and string.lower(info.name):find(qLow, 1, true) then
+                    return self:SetPinnedItem(tonumber(id), info.name, info.icon, info.link, false)
+                end
+            end
+        end
+    end
+    if self.db and self.db.prices then
+        for id, rec in pairs(self.db.prices) do
+            if rec.name and string.lower(rec.name):find(qLow, 1, true) then
+                return self:SetPinnedItem(tonumber(id), rec.name, nil, nil, false)
+            end
+        end
+    end
+    local n, l, _, _, _, _, _, _, _, ic = self.GetItemInfoCompat(trimmed)
+    if l then
+        local id = tonumber(l:match("item:(%d+)"))
+        if id then
+            return self:SetPinnedItem(id, n, ic, l, false)
+        end
+    end
+
+    self:Print(string.format(self:L("MSG_PIN_NOT_FOUND"), trimmed))
+    return false
+end
+
+function Hourly:GetPinnedItemMetrics()
+    local s = self.db and self.db.settings
+    if not s or not s.pinnedItemID or s.pinnedItemID <= 0 then return nil end
+
+    local itemID = s.pinnedItemID
+    local count, totalValue = 0, 0
+    local name = (s.pinnedItemName ~= "" and s.pinnedItemName) or ("Item #" .. tostring(itemID))
+    local icon = (s.pinnedItemIcon and s.pinnedItemIcon ~= 0) and s.pinnedItemIcon or self.ICON_TEXTURE
+    local link = (s.pinnedItemLink ~= "" and s.pinnedItemLink) or name
+
+    for _, e in ipairs(self.session.lootLog or {}) do
+        if e.itemID == itemID then
+            count = e.count or 0
+            totalValue = e.totalValue or 0
+            if e.name then name = e.name end
+            if e.icon then icon = e.icon end
+            if e.link then link = e.link end
+            break
+        end
+    end
+
+    local elapsed = self:GetElapsedSeconds()
+    local denom = elapsed > 0 and math.max(elapsed, 1) or 0
+    local perHour = denom > 0 and ((count / denom) * 3600) or 0
+    local valuePerHour = denom > 0 and ((totalValue / denom) * 3600) or 0
+    local kills = self.session.kills or 0
+    local dropRatePct = (kills > 0 and count > 0) and ((count / kills) * 100) or nil
+
+    return {
+        id = itemID,
+        name = name,
+        icon = icon,
+        link = link,
+        count = count,
+        perHour = perHour,
+        totalValue = totalValue,
+        valuePerHour = valuePerHour,
+        kills = kills,
+        dropRatePct = dropRatePct,
+    }
+end
+
+function Hourly:RecordMobKill(mobName)
+    if not self.db or not mobName or mobName == "" or self.IsSecret(mobName) then return end
+    self.db.mobStats = self.db.mobStats or {}
+    local entry = self.db.mobStats[mobName]
+    if not entry then
+        -- Cap mobStats size to 500 entries so SavedVariables stays tiny
+        local totalMobs = 0
+        local oldestName, oldestTs = nil, nil
+        for k, v in pairs(self.db.mobStats) do
+            totalMobs = totalMobs + 1
+            local ts = v.lastSeen or 0
+            if not oldestTs or ts < oldestTs then
+                oldestTs = ts
+                oldestName = k
+            end
+        end
+        if totalMobs >= 500 and oldestName then
+            self.db.mobStats[oldestName] = nil
+        end
+        entry = { kills = 0, drops = {}, lastSeen = time() }
+        self.db.mobStats[mobName] = entry
+    end
+    entry.kills = (entry.kills or 0) + 1
+    entry.lastSeen = time()
+end
+
+function Hourly:RecordMobDrop(mobName, itemID, count)
+    if not self.db or not mobName or mobName == "" or not itemID or self.IsSecret(mobName) then return end
+    count = (count and count > 0) and count or 1
+    self.db.mobStats = self.db.mobStats or {}
+    local entry = self.db.mobStats[mobName]
+    if not entry then
+        entry = { kills = 0, drops = {}, lastSeen = time() }
+        self.db.mobStats[mobName] = entry
+    end
+    entry.drops = entry.drops or {}
+    entry.drops[itemID] = (entry.drops[itemID] or 0) + count
+    entry.lastSeen = time()
+end
+
+-- Returns drops, kills, pct, isMobSpecific
+function Hourly:GetMobDropEstimate(mobName, itemID)
+    if not itemID or itemID <= 0 then return nil end
+    local entry = self.db and self.db.mobStats and mobName and self.db.mobStats[mobName]
+    if entry and (entry.kills or 0) > 0 then
+        local d = (entry.drops and entry.drops[itemID]) or 0
+        local k = entry.kills
+        return d, k, (d / k) * 100, true
+    end
+    -- Fallback to current session drop rate if player has kills & drops of this item
+    local pin = self:GetPinnedItemMetrics()
+    if pin and pin.id == itemID and pin.kills > 0 and pin.count > 0 then
+        return pin.count, pin.kills, (pin.count / pin.kills) * 100, false
+    end
+    return nil
+end
+
+-- ============================================================================
+-- All-Time Gathering / Fishing & Disenchanting Trackers
+-- ============================================================================
+
+function Hourly:GetAllTimeGathering()
+    if not self.db then
+        return {
+            mining = { count = 0, value = 0 },
+            herbalism = { count = 0, value = 0 },
+            skinning = { count = 0, value = 0 },
+            fishing = { count = 0, value = 0 },
+        }
+    end
+    self.db.gatheringByChar = self.db.gatheringByChar or {}
+    local key = self:GetCharKey()
+    local g = self.db.gatheringByChar[key]
+    if type(g) ~= "table" then
+        g = {}
+        self.db.gatheringByChar[key] = g
+    end
+    for _, prof in ipairs({ "mining", "herbalism", "skinning", "fishing" }) do
+        if type(g[prof]) ~= "table" then
+            g[prof] = { count = 0, value = 0 }
+        end
+    end
+    return g
+end
+
+function Hourly:AddGatheringLoot(profKey, count, totalValue)
+    if not self.db or not self.db.settings.trackGathering then return end
+    local g = self:GetAllTimeGathering()
+    local bucket = g[profKey]
+    if not bucket then return end
+    bucket.count = (bucket.count or 0) + math.max(1, math.floor(count or 1))
+    bucket.value = (bucket.value or 0) + math.max(0, math.floor(totalValue or 0))
+    if self.RefreshSettingsUI then self:RefreshSettingsUI() end
+end
+
+function Hourly:GetAllTimeDisenchant()
+    if not self.db then
+        return { count = 0, inputValue = 0, outputValue = 0, netProfit = 0 }
+    end
+    self.db.disenchantByChar = self.db.disenchantByChar or {}
+    local key = self:GetCharKey()
+    local d = self.db.disenchantByChar[key]
+    if type(d) ~= "table" then
+        d = { count = 0, inputValue = 0, outputValue = 0, netProfit = 0 }
+        self.db.disenchantByChar[key] = d
+    end
+    return d
+end
+
+function Hourly:RecordDisenchant(inputValue, outputValue)
+    if not self.db or not self.db.settings.trackDisenchant then return end
+    local d = self:GetAllTimeDisenchant()
+    inputValue = math.max(0, math.floor(inputValue or 0))
+    outputValue = math.max(0, math.floor(outputValue or 0))
+    d.count = (d.count or 0) + 1
+    d.inputValue = (d.inputValue or 0) + inputValue
+    d.outputValue = (d.outputValue or 0) + outputValue
+    d.netProfit = d.outputValue - d.inputValue
+    if self.RefreshSettingsUI then self:RefreshSettingsUI() end
+end
+
+function Hourly:ResetAllTimeProfStats()
+    if not self.db then return end
+    local key = self:GetCharKey()
+    self.db.gatheringByChar = self.db.gatheringByChar or {}
+    self.db.gatheringByChar[key] = {
+        mining = { count = 0, value = 0 },
+        herbalism = { count = 0, value = 0 },
+        skinning = { count = 0, value = 0 },
+        fishing = { count = 0, value = 0 },
+    }
+    self.db.disenchantByChar = self.db.disenchantByChar or {}
+    self.db.disenchantByChar[key] = { count = 0, inputValue = 0, outputValue = 0, netProfit = 0 }
+    self:Print(self:L("MSG_PROFS_RESET"))
+    if self.RefreshSettingsUI then self:RefreshSettingsUI() end
+end
+
+-- ============================================================================
+-- All-Time Service & Trade Tips Tracker (Enchanting, Lockpicking, Portals)
+-- ============================================================================
+
+function Hourly:GetAllTimeTips()
+    if not self.db then
+        return { total = 0, count = 0, serviceTotal = 0, serviceCount = 0, directTotal = 0, directCount = 0 }
+    end
+    self.db.tipsByChar = self.db.tipsByChar or {}
+    local key = self:GetCharKey()
+    local t = self.db.tipsByChar[key]
+    if type(t) ~= "table" then
+        t = { total = 0, count = 0, serviceTotal = 0, serviceCount = 0, directTotal = 0, directCount = 0 }
+        self.db.tipsByChar[key] = t
+    end
+    return t
+end
+
+function Hourly:RecordTip(copper, isService, fromPlayer)
+    if not self.db or not self.db.settings.trackTips then return false end
+    copper = math.floor(tonumber(copper) or 0)
+    if copper <= 0 then return false end
+
+    local t = self:GetAllTimeTips()
+    t.total = (t.total or 0) + copper
+    t.count = (t.count or 0) + 1
+    if isService then
+        t.serviceTotal = (t.serviceTotal or 0) + copper
+        t.serviceCount = (t.serviceCount or 0) + 1
+    else
+        t.directTotal = (t.directTotal or 0) + copper
+        t.directCount = (t.directCount or 0) + 1
+    end
+
+    local kindLabel = isService and "Service" or "Direct"
+    if fromPlayer and fromPlayer ~= "" then
+        kindLabel = kindLabel .. " - " .. fromPlayer
+    end
+    self:Print(string.format(self:L("MSG_TIP_RECEIVED"), kindLabel, self:FormatMoney(copper, true)))
+
+    if self.UpdateDisplay then self:UpdateDisplay() end
+    if self.RefreshSettingsUI then self:RefreshSettingsUI() end
+    return true
+end
+
+function Hourly:ResetAllTimeTips()
+    if not self.db then return end
+    self.db.tipsByChar = self.db.tipsByChar or {}
+    self.db.tipsByChar[self:GetCharKey()] = {
+        total = 0, count = 0,
+        serviceTotal = 0, serviceCount = 0,
+        directTotal = 0, directCount = 0,
+    }
+    self:Print(self:L("MSG_TIPS_RESET"))
+    if self.UpdateDisplay then self:UpdateDisplay() end
+    if self.RefreshSettingsUI then self:RefreshSettingsUI() end
+end
+
+-- ============================================================================
+-- Hall of Fame (Personal Bests / Lifetime Records)
+-- ============================================================================
+
+function Hourly:GetRecords()
+    if not self.db then
+        return { allTimeGold = 0, allTimeKills = 0, bestDrop = nil, bestGph = nil, longestSession = nil }
+    end
+    self.db.recordsByChar = self.db.recordsByChar or {}
+    local key = self:GetCharKey()
+    local r = self.db.recordsByChar[key]
+    if type(r) ~= "table" then
+        r = { allTimeGold = 0, allTimeKills = 0, bestDrop = nil, bestGph = nil, longestSession = nil }
+        self.db.recordsByChar[key] = r
+    end
+    return r
+end
+
+function Hourly:AddRecordGold(copper)
+    if not copper or copper <= 0 or not self.db then return end
+    local r = self:GetRecords()
+    r.allTimeGold = (r.allTimeGold or 0) + math.floor(copper)
+end
+
+function Hourly:AddRecordKill()
+    if not self.db then return end
+    local r = self:GetRecords()
+    r.allTimeKills = (r.allTimeKills or 0) + 1
+end
+
+function Hourly:CheckBestDropRecord(itemID, name, link, icon, unitPrice, count)
+    if not self.db or not unitPrice or unitPrice <= 0 then return end
+    local r = self:GetRecords()
+    if not r.bestDrop or unitPrice > (r.bestDrop.value or 0) then
+        local zone = (GetRealZoneText and GetRealZoneText()) or (GetZoneText and GetZoneText()) or "Unknown"
+        local nowTs = time()
+        r.bestDrop = {
+            itemID = itemID,
+            name = name or link or ("Item #" .. tostring(itemID)),
+            link = link,
+            icon = icon or self.ICON_TEXTURE,
+            value = math.floor(unitPrice),
+            zone = zone,
+            dateStr = (date and date("%Y-%m-%d", nowTs)) or tostring(nowTs),
+        }
+    end
+end
+
+function Hourly:UpdateRunRecords(elapsed, gph, zone)
+    if not self.db then return end
+    local r = self:GetRecords()
+    local nowTs = time()
+    local dateStr = (date and date("%Y-%m-%d", nowTs)) or tostring(nowTs)
+    zone = (zone and zone ~= "") and zone or "Unknown"
+
+    if elapsed and elapsed >= 300 and gph and gph > 0 then
+        if not r.bestGph or gph > (r.bestGph.gph or 0) then
+            r.bestGph = {
+                gph = math.floor(gph),
+                elapsed = math.floor(elapsed),
+                zone = zone,
+                dateStr = dateStr,
+            }
+        end
+    end
+    if elapsed and elapsed > 0 then
+        if not r.longestSession or elapsed > (r.longestSession.elapsed or 0) then
+            r.longestSession = {
+                elapsed = math.floor(elapsed),
+                zone = zone,
+                dateStr = dateStr,
+            }
+        end
+    end
+end
+
+function Hourly:ResetRecords()
+    if not self.db then return end
+    self.db.recordsByChar = self.db.recordsByChar or {}
+    self.db.recordsByChar[self:GetCharKey()] = {
+        allTimeGold = 0,
+        allTimeKills = 0,
+        bestDrop = nil,
+        bestGph = nil,
+        longestSession = nil,
+    }
+    self:Print(self:L("MSG_HOF_RESET"))
+    if self.RefreshSettingsUI then self:RefreshSettingsUI() end
+end
+
+-- ============================================================================
+-- Free Bag Space Helper (Normal Bags Only — Ignores Quivers / Soul Bags)
+-- ============================================================================
+
+function Hourly:GetFreeBagSlots()
+    local totalFree = 0
+    local numBags = NUM_BAG_SLOTS or 4
+    local hasAPI = false
+    for bag = 0, numBags do
+        local free, bagType
+        if C_Container and C_Container.GetContainerNumFreeSlots then
+            hasAPI = true
+            local ok, f, bt = pcall(C_Container.GetContainerNumFreeSlots, bag)
+            if ok then free, bagType = f, bt end
+        elseif GetContainerNumFreeSlots then
+            hasAPI = true
+            local ok, f, bt = pcall(GetContainerNumFreeSlots, bag)
+            if ok then free, bagType = f, bt end
+        end
+        if free and (bag == 0 or bagType == nil or bagType == 0) then
+            totalFree = totalFree + free
+        end
+    end
+    if not hasAPI then return nil end
+    return totalFree
+end
+
 function Hourly:AddXP(amount)
     if not amount or amount <= 0 then return end
     if not self:EnsureSessionStarted() then return end
@@ -900,7 +1473,153 @@ function Hourly:AddHonor(amount)
     if not self:EnsureSessionStarted() then return end
 
     self.session.honorGained = self.session.honorGained + amount
+    self:CheckGoalProgress()
     if self.UpdateDisplay then self:UpdateDisplay() end
+end
+
+-- ============================================================================
+-- Instance Lockout Tracker (5 instances/hour) & Farm Goal Engine
+-- ============================================================================
+
+function Hourly:GetActiveLockoutInfo()
+    local nowTs = time()
+    local list = (self.db and self.db.instanceLockouts) or {}
+    local active = {}
+    local oldestTs = nil
+
+    for _, rec in ipairs(list) do
+        if rec.timestamp and (nowTs - rec.timestamp) < 3600 then
+            table.insert(active, rec)
+            if not oldestTs or rec.timestamp < oldestTs then
+                oldestTs = rec.timestamp
+            end
+        end
+    end
+
+    if self.db then
+        self.db.instanceLockouts = active
+    end
+
+    local nextExpirySec = oldestTs and math.max(0, 3600 - (nowTs - oldestTs)) or nil
+    return #active, nextExpirySec, active
+end
+
+function Hourly:RecordInstanceEntry(instanceName)
+    if not self.db or not self.db.settings.trackInstances then return end
+    if not instanceName or instanceName == "" then return end
+
+    local nowTs = time()
+    self.db.instanceLockouts = self.db.instanceLockouts or {}
+    table.insert(self.db.instanceLockouts, 1, {
+        timestamp = nowTs,
+        name = instanceName,
+    })
+    -- Prune > 1 hour
+    self:GetActiveLockoutInfo()
+
+    self.session.currentInstanceName = instanceName
+    self.session.currentInstanceStart = GetTime()
+    self.session.instanceRunsCount = (self.session.instanceRunsCount or 0) + 1
+    if self.UpdateDisplay then self:UpdateDisplay() end
+end
+
+function Hourly:ClearCurrentInstance()
+    self.session.currentInstanceName = nil
+    self.session.currentInstanceStart = 0
+    if self.UpdateDisplay then self:UpdateDisplay() end
+end
+
+function Hourly:CheckGoalProgress()
+    local cfg = self.db and self.db.settings
+    if not cfg or cfg.goalType == "none" or self.session.goalReachedFired then return end
+
+    local m = self:GetMetrics()
+    if m.goalTarget and m.goalTarget > 0 and m.goalCurrent >= m.goalTarget then
+        self.session.goalReachedFired = true
+        local targetText = (cfg.goalType == "gold")
+            and self:FormatMoney(m.goalTarget, true)
+            or (self:FormatCompactNumber(m.goalTarget) .. " Honor")
+        self:Print(string.format(self:L("MSG_GOAL_REACHED"), targetText))
+        if self.ShowGoalReachedBanner then
+            self:ShowGoalReachedBanner(targetText)
+        end
+    end
+end
+
+-- ============================================================================
+-- Share Summary to Chat (Party / Raid / Guild or Chat EditBox)
+-- ============================================================================
+
+local function DispatchChatSummary(text, insertToEditBox)
+    if insertToEditBox then
+        if ChatEdit_ActivateChat and ChatFrame1EditBox then
+            ChatEdit_ActivateChat(ChatFrame1EditBox)
+            ChatFrame1EditBox:Insert(text)
+            return
+        elseif ChatFrame_OpenChat then
+            ChatFrame_OpenChat(text)
+            return
+        end
+    end
+
+    local channel = nil
+    if IsInRaid and IsInRaid() then
+        channel = "RAID"
+    elseif IsInGroup and IsInGroup() then
+        channel = "PARTY"
+    elseif IsInGuild and IsInGuild() then
+        channel = "GUILD"
+    end
+
+    if channel and SendChatMessage then
+        pcall(SendChatMessage, text, channel)
+        Hourly:Print(string.format(Hourly:L("MSG_SHARED_CHAT"), channel))
+    else
+        Hourly:Print(text)
+    end
+end
+
+function Hourly:ShareSessionToChat(insertToEditBox)
+    local m = self:GetMetrics()
+    local zone = (GetRealZoneText and GetRealZoneText()) or (GetZoneText and GetZoneText()) or "Farm"
+    if zone == "" then zone = "Farm" end
+
+    local parts = {
+        string.format("[Hourly] %s (%s): %s/h", zone, self:FormatElapsed(m.elapsed), self:FormatMoneyPlain(m.gph)),
+        "Total: " .. self:FormatMoneyPlain(m.totalGold),
+    }
+    if m.xpGained > 0 then
+        table.insert(parts, self:FormatCompactNumber(m.xph) .. " XP/h")
+    end
+    if m.honorGained > 0 then
+        table.insert(parts, self:FormatCompactNumber(m.hph) .. " Honor/h")
+    end
+
+    local top = self:GetSortedLootLog("value")[1]
+    if top and top.totalValue > 0 then
+        local itemLabel = top.link or top.name
+        local qty = (top.count and top.count > 1) and ("x" .. top.count) or ""
+        table.insert(parts, "Top: " .. itemLabel .. qty .. " (" .. self:FormatMoneyPlain(top.totalValue) .. ")")
+    end
+
+    DispatchChatSummary(table.concat(parts, " | "), insertToEditBox)
+end
+
+function Hourly:ShareRunToChat(run, insertToEditBox)
+    if not run then return end
+    local parts = {
+        string.format("[Hourly] %s (%s): %s/h", run.zone or "Farm", self:FormatElapsed(run.elapsed or 0), self:FormatMoneyPlain(run.gph or 0)),
+        "Total: " .. self:FormatMoneyPlain(run.totalGold or 0),
+    }
+    if (run.xpGained or 0) > 0 then
+        table.insert(parts, self:FormatCompactNumber(run.xph or 0) .. " XP/h")
+    end
+    if run.topDrops and run.topDrops[1] then
+        local d = run.topDrops[1]
+        local qty = (d.count and d.count > 1) and ("x" .. d.count) or ""
+        table.insert(parts, "Top: " .. (d.link or d.name) .. qty .. " (" .. self:FormatMoneyPlain(d.totalValue or 0) .. ")")
+    end
+    DispatchChatSummary(table.concat(parts, " | "), insertToEditBox)
 end
 
 function Hourly:AddReputation(faction, amount)
@@ -921,36 +1640,74 @@ function Hourly:GetMetrics()
 
     local ahTotal = s.ahLootGold
     local vendorTotal = s.vendorLootGold + (includeRaw and s.rawGold or 0)
-    local totalGold = ahTotal + vendorTotal
+    local grossGold = ahTotal + vendorTotal
+    local expenses = s.expenses or 0
+    local totalGold = self.db.settings.deductExpenses and (grossGold - expenses) or grossGold
     local pickPocketSession = s.pickPocketLoot + (includeRaw and s.pickPocketCoins or 0)
     local allPP = self:GetAllTimePickPocket()
     local pickPocketAllCoins = allPP.coins or 0
     local pickPocketAllLoot = allPP.loot or 0
     local pickPocketAllTotal = pickPocketAllCoins + pickPocketAllLoot
+    local allTips = self:GetAllTimeTips()
 
     local denomSec = elapsed > 0 and math.max(elapsed, 1) or 0
-    local gph, xpm, xph, hph, rph = 0, 0, 0, 0, 0
+    local gph, xpm, xph, hph, rph, kph = 0, 0, 0, 0, 0, 0
     if denomSec > 0 then
         gph = (totalGold / denomSec) * 3600
         xpm = (s.xpGained / denomSec) * 60
         xph = (s.xpGained / denomSec) * 3600
         hph = (s.honorGained / denomSec) * 3600
         rph = (s.repGained / denomSec) * 3600
+        kph = ((s.kills or 0) / denomSec) * 3600
     end
 
     local level = UnitLevel and UnitLevel("player") or 1
     local maxLevel = self.GetMaxPlayerLevelCompat()
     local isMaxLevel = level >= maxLevel
     local ttlSeconds = nil
-    if not isMaxLevel and s.xpGained > 0 and denomSec > 0 and UnitXP and UnitXPMax then
+    local killsToLevel = nil
+    if not isMaxLevel and UnitXP and UnitXPMax then
         local curXP = UnitXP("player") or 0
         local maxXP = UnitXPMax("player") or 0
         local remXP = math.max(0, maxXP - curXP)
-        local xpPerSec = s.xpGained / denomSec
-        if xpPerSec > 0 then
-            ttlSeconds = remXP / xpPerSec
+        if s.xpGained > 0 and denomSec > 0 then
+            local xpPerSec = s.xpGained / denomSec
+            if xpPerSec > 0 then
+                ttlSeconds = remXP / xpPerSec
+            end
+        end
+        if (s.xpKills or 0) > 0 and (s.killXP or 0) > 0 then
+            local avgKillXP = s.killXP / s.xpKills
+            if avgKillXP > 0 then
+                killsToLevel = math.ceil(remXP / avgKillXP)
+            end
         end
     end
+
+    -- Farm Goal metrics
+    local goalType = self.db.settings.goalType or "none"
+    local goalAmount = math.max(1, tonumber(self.db.settings.goalAmount) or 100)
+    local goalCurrent, goalTarget, goalPct, goalEtaSec = 0, 0, 0, nil
+    if goalType == "gold" then
+        goalTarget = goalAmount * 10000
+        goalCurrent = math.max(0, totalGold)
+        goalPct = math.min(100, (goalCurrent / goalTarget) * 100)
+        if goalCurrent < goalTarget and gph > 0 then
+            goalEtaSec = ((goalTarget - goalCurrent) / (gph / 3600))
+        end
+    elseif goalType == "honor" then
+        goalTarget = goalAmount
+        goalCurrent = math.max(0, s.honorGained or 0)
+        goalPct = math.min(100, (goalCurrent / goalTarget) * 100)
+        if goalCurrent < goalTarget and hph > 0 then
+            goalEtaSec = ((goalTarget - goalCurrent) / (hph / 3600))
+        end
+    end
+
+    -- Instance Lockout info
+    local lockoutCount, lockoutNextSec = self:GetActiveLockoutInfo()
+    local instElapsed = (s.currentInstanceName and s.currentInstanceStart and s.currentInstanceStart > 0)
+        and math.max(0, GetTime() - s.currentInstanceStart) or 0
 
     return {
         elapsed = elapsed,
@@ -961,6 +1718,8 @@ function Hourly:GetMetrics()
         ahTotal = ahTotal,
         vendorTotal = vendorTotal,
         totalGold = totalGold,
+        grossGold = grossGold,
+        expenses = expenses,
         rawGold = s.rawGold,
         ahLootGold = s.ahLootGold,
         vendorLootGold = s.vendorLootGold,
@@ -970,6 +1729,12 @@ function Hourly:GetMetrics()
         pickPocketAllCoins = pickPocketAllCoins,
         pickPocketAllLoot = pickPocketAllLoot,
         pickPocketAllTotal = pickPocketAllTotal,
+        tipsAllTotal = allTips.total or 0,
+        tipsAllCount = allTips.count or 0,
+        tipsServiceTotal = allTips.serviceTotal or 0,
+        tipsServiceCount = allTips.serviceCount or 0,
+        tipsDirectTotal = allTips.directTotal or 0,
+        tipsDirectCount = allTips.directCount or 0,
         ahItemsCount = s.ahItemsCount,
         vendorItemsCount = s.vendorItemsCount,
         itemsLooted = s.itemsLooted,
@@ -978,11 +1743,23 @@ function Hourly:GetMetrics()
         xpm = xpm,
         xph = xph,
         ttlSeconds = ttlSeconds,
+        killsToLevel = killsToLevel,
+        kills = s.kills or 0,
+        kph = kph,
         isMaxLevel = isMaxLevel,
         honorGained = s.honorGained,
         hph = hph,
         repGained = s.repGained,
         rph = rph,
+        goalType = goalType,
+        goalCurrent = goalCurrent,
+        goalTarget = goalTarget,
+        goalPct = goalPct,
+        goalEtaSec = goalEtaSec,
+        lockoutCount = lockoutCount,
+        lockoutNextSec = lockoutNextSec,
+        currentInstanceName = s.currentInstanceName,
+        currentInstanceElapsed = instElapsed,
     }
 end
 
@@ -1021,6 +1798,21 @@ function Hourly:SaveCurrentRun(customLabel, silent)
         })
     end
 
+    -- Compact per-item counts (top 40) so History "By Item" can rank zones for any farmed ore/fish/herb/drop
+    local itemCounts = {}
+    for i = 1, math.min(#sortedLoot, 40) do
+        local e = sortedLoot[i]
+        if e.itemID and (e.count or 0) > 0 then
+            itemCounts[e.itemID] = {
+                count = e.count,
+                name = e.name,
+                icon = e.icon,
+                link = e.link,
+                value = e.totalValue or 0,
+            }
+        end
+    end
+
     local nowTs = time()
     local dateStr = (date and date("%Y-%m-%d %H:%M", nowTs)) or tostring(nowTs)
     local run = {
@@ -1044,7 +1836,10 @@ function Hourly:SaveCurrentRun(customLabel, silent)
         repGained = math.floor(m.repGained),
         rph = math.floor(m.rph),
         topDrops = topDrops,
+        itemCounts = itemCounts,
     }
+
+    self:UpdateRunRecords(run.elapsed, run.gph, run.zone)
 
     self.db.history = self.db.history or {}
     table.insert(self.db.history, 1, run)
@@ -1120,6 +1915,9 @@ function Hourly:SaveActiveSessionSnapshot()
     if zone == "" then zone = "Unknown" end
     local subzone = (GetSubZoneText and GetSubZoneText()) or ""
 
+    local m = self:GetMetrics()
+    self:UpdateRunRecords(elapsed, m.gph, zone)
+
     self.db.activeSessionByChar = self.db.activeSessionByChar or {}
     self.db.activeSessionByChar[self:GetCharKey()] = {
         savedAt = time(),
@@ -1131,11 +1929,15 @@ function Hourly:SaveActiveSessionSnapshot()
         rawGold = s.rawGold,
         ahLootGold = s.ahLootGold,
         vendorLootGold = s.vendorLootGold,
+        expenses = s.expenses or 0,
         pickPocketCoins = s.pickPocketCoins,
         pickPocketLoot = s.pickPocketLoot,
         ahItemsCount = s.ahItemsCount,
         vendorItemsCount = s.vendorItemsCount,
         itemsLooted = s.itemsLooted,
+        kills = s.kills or 0,
+        xpKills = s.xpKills or 0,
+        killXP = s.killXP or 0,
         xpGained = s.xpGained,
         honorGained = s.honorGained,
         repGained = s.repGained,
@@ -1165,6 +1967,19 @@ function Hourly:ArchiveSnapshotToHistory(snap)
             source = e.source,
         })
     end
+    local itemCounts = {}
+    for i = 1, math.min(#sortedLoot, 40) do
+        local e = sortedLoot[i]
+        if e.itemID and (e.count or 0) > 0 then
+            itemCounts[e.itemID] = {
+                count = e.count,
+                name = e.name,
+                icon = e.icon,
+                link = e.link,
+                value = e.totalValue or 0,
+            }
+        end
+    end
 
     local ts = snap.savedAt or time()
     local run = {
@@ -1188,7 +2003,9 @@ function Hourly:ArchiveSnapshotToHistory(snap)
         repGained = math.floor(snap.repGained or 0),
         rph = math.floor(((snap.repGained or 0) / elapsed) * 3600),
         topDrops = topDrops,
+        itemCounts = itemCounts,
     }
+    self:UpdateRunRecords(run.elapsed, run.gph, run.zone)
 
     self.db.history = self.db.history or {}
     table.insert(self.db.history, 1, run)
@@ -1231,11 +2048,15 @@ function Hourly:RestoreOrArchiveActiveSession()
     s.rawGold = snap.rawGold or 0
     s.ahLootGold = snap.ahLootGold or 0
     s.vendorLootGold = snap.vendorLootGold or 0
+    s.expenses = snap.expenses or 0
     s.pickPocketCoins = snap.pickPocketCoins or 0
     s.pickPocketLoot = snap.pickPocketLoot or 0
     s.ahItemsCount = snap.ahItemsCount or 0
     s.vendorItemsCount = snap.vendorItemsCount or 0
     s.itemsLooted = snap.itemsLooted or 0
+    s.kills = snap.kills or 0
+    s.xpKills = snap.xpKills or 0
+    s.killXP = snap.killXP or 0
     s.xpGained = snap.xpGained or 0
     s.honorGained = snap.honorGained or 0
     s.repGained = snap.repGained or 0
@@ -1335,6 +2156,7 @@ function Hourly:CombineHistoryRuns(runs)
     local totalXP, totalHonor, totalRep, totalPP, totalItems = 0, 0, 0, 0, 0
     local zoneSet, zoneName = {}, nil
     local dropMap = {}
+    local itemCounts = {}
 
     for _, r in ipairs(runs) do
         totalElapsed = totalElapsed + math.max(1, r.elapsed or 0)
@@ -1351,6 +2173,25 @@ function Hourly:CombineHistoryRuns(runs)
         local z = r.zone or "Unknown"
         zoneSet[z] = true
         zoneName = z
+
+        if type(r.itemCounts) == "table" then
+            for id, info in pairs(r.itemCounts) do
+                local numId = tonumber(id)
+                if numId then
+                    if not itemCounts[numId] then
+                        itemCounts[numId] = {
+                            count = 0,
+                            name = info.name,
+                            icon = info.icon,
+                            link = info.link,
+                            value = 0,
+                        }
+                    end
+                    itemCounts[numId].count = itemCounts[numId].count + (info.count or 0)
+                    itemCounts[numId].value = itemCounts[numId].value + (info.value or 0)
+                end
+            end
+        end
 
         if type(r.topDrops) == "table" then
             for _, d in ipairs(r.topDrops) do
@@ -1406,6 +2247,7 @@ function Hourly:CombineHistoryRuns(runs)
         repGained = math.floor(totalRep),
         rph = math.floor((totalRep / denom) * 3600),
         topDrops = topDrops,
+        itemCounts = itemCounts,
     }
 
     self.db.history = self.db.history or {}
@@ -1491,6 +2333,125 @@ function Hourly:GetZoneAggregates()
     return list
 end
 
+-- Returns list of unique farmed items across saved History (+ pinned item) for History "By Item" tab
+function Hourly:GetKnownHistoryItems()
+    local byId = {}
+    local list = {}
+    local pinnedID = self.db and self.db.settings and self.db.settings.pinnedItemID or 0
+
+    local function TouchItem(id, name, icon, link, count, value)
+        id = tonumber(id)
+        if not id or id <= 0 then return end
+        local rec = byId[id]
+        if not rec then
+            rec = {
+                itemID = id,
+                name = name or ("Item #" .. tostring(id)),
+                icon = icon or self.ICON_TEXTURE,
+                link = link or name,
+                totalCount = 0,
+                totalValue = 0,
+                isPinned = (id == pinnedID),
+            }
+            byId[id] = rec
+            table.insert(list, rec)
+        end
+        rec.totalCount = rec.totalCount + (count or 0)
+        rec.totalValue = rec.totalValue + (value or 0)
+        if name and name ~= "" then rec.name = name end
+        if icon and icon ~= 0 then rec.icon = icon end
+        if link and link ~= "" then rec.link = link end
+    end
+
+    if pinnedID > 0 then
+        local s = self.db.settings
+        TouchItem(pinnedID, s.pinnedItemName, s.pinnedItemIcon, s.pinnedItemLink, 0, 0)
+    end
+
+    for _, run in ipairs((self.db and self.db.history) or {}) do
+        if type(run.itemCounts) == "table" then
+            for id, info in pairs(run.itemCounts) do
+                TouchItem(id, info.name, info.icon, info.link, info.count or 0, info.value or 0)
+            end
+        elseif type(run.topDrops) == "table" then
+            for _, d in ipairs(run.topDrops) do
+                TouchItem(d.itemID, d.name, nil, d.link, d.count or 1, d.totalValue or 0)
+            end
+        end
+    end
+
+    table.sort(list, function(a, b)
+        if a.isPinned ~= b.isPinned then return a.isPinned end
+        if a.totalCount ~= b.totalCount then return a.totalCount > b.totalCount end
+        return a.totalValue > b.totalValue
+    end)
+
+    return list
+end
+
+-- Ranks zones by avg Items/hour for a specific itemID across saved runs
+function Hourly:GetItemZoneAggregates(itemID)
+    itemID = tonumber(itemID)
+    if not itemID or itemID <= 0 then return {} end
+
+    local byZone = {}
+    local list = {}
+    local history = (self.db and self.db.history) or {}
+
+    for _, run in ipairs(history) do
+        local info = run.itemCounts and (run.itemCounts[itemID] or run.itemCounts[tostring(itemID)])
+        local cnt, val = 0, 0
+        if info then
+            cnt = info.count or 0
+            val = info.value or 0
+        elseif type(run.topDrops) == "table" then
+            for _, d in ipairs(run.topDrops) do
+                if d.itemID == itemID then
+                    cnt = cnt + (d.count or 1)
+                    val = val + (d.totalValue or 0)
+                end
+            end
+        end
+
+        if cnt > 0 then
+            local z = run.zone or "Unknown"
+            local elapsed = math.max(1, run.elapsed or 1)
+            local runPerHour = (cnt / elapsed) * 3600
+            local agg = byZone[z]
+            if not agg then
+                agg = {
+                    zone = z,
+                    runs = 0,
+                    totalElapsed = 0,
+                    totalCount = 0,
+                    totalValue = 0,
+                    bestPerHour = 0,
+                }
+                byZone[z] = agg
+                table.insert(list, agg)
+            end
+            agg.runs = agg.runs + 1
+            agg.totalElapsed = agg.totalElapsed + elapsed
+            agg.totalCount = agg.totalCount + cnt
+            agg.totalValue = agg.totalValue + val
+            if runPerHour > agg.bestPerHour then
+                agg.bestPerHour = runPerHour
+            end
+        end
+    end
+
+    for _, agg in ipairs(list) do
+        local denom = math.max(1, agg.totalElapsed)
+        agg.avgPerHour = (agg.totalCount / denom) * 3600
+        agg.avgValuePerHour = (agg.totalValue / denom) * 3600
+    end
+
+    table.sort(list, function(a, b)
+        return a.avgPerHour > b.avgPerHour
+    end)
+    return list
+end
+
 -- ============================================================================
 -- Slash Commands
 -- ============================================================================
@@ -1516,6 +2477,24 @@ function Hourly:HandleSlashCommand(msg)
     elseif cmd == "debugclear" then
         if self.db then self.db.debugLog = {} end
         self:Print("Debug log cleared.")
+    elseif cmd == "debugmm" then
+        local b = self.minimapButton
+        local hasStub = LibStub ~= nil
+        local hasLDB = hasStub and (LibStub("LibDataBroker-1.1", true) ~= nil)
+        local hasLDBI = hasStub and (LibStub("LibDBIcon-1.0", true) ~= nil)
+        local bName = b and b:GetName() or "nil"
+        local pName = (b and b:GetParent() and b:GetParent():GetName()) or "nil"
+        local ic = b and b.icon
+        self:Print(string.format(
+            "MM v%s | LDB=%s LDBIcon=%s usedLDB=%s | btn=%s parent=%s | iconTex=%s",
+            tostring(self.VERSION),
+            tostring(hasLDB),
+            tostring(hasLDBI),
+            tostring(self.ldbDataObj ~= nil),
+            tostring(bName),
+            tostring(pName),
+            tostring(ic and ic:GetTexture())
+        ))
     elseif cmd == "pause" or cmd == "resume" then
         self:TogglePause(false)
     elseif cmd == "log" or cmd == "loot" then
@@ -1524,6 +2503,20 @@ function Hourly:HandleSlashCommand(msg)
         if self.ToggleHistoryFrame then self:ToggleHistoryFrame() end
     elseif cmd == "save" then
         self:SaveCurrentRun(rest ~= "" and rest or nil, false)
+    elseif cmd == "share" then
+        self:ShareSessionToChat(false)
+    elseif cmd == "pin" then
+        if rest and rest ~= "" then
+            self:PinItemByQuery(rest)
+        else
+            self:ClearPinnedItem(false)
+        end
+    elseif cmd == "unpin" then
+        self:ClearPinnedItem(false)
+    elseif cmd == "testdrop" then
+        if self.ShowBigDropAlert then
+            self:ShowBigDropAlert("|cffa335ee[Test Epic Sword]|r", self.ICON_TEXTURE, 330000, "AH", 1)
+        end
     elseif cmd == "scan" or cmd == "ah" then
         if self.TriggerAHScan then self:TriggerAHScan(true) end
     elseif cmd == "lock" then
@@ -1539,6 +2532,8 @@ function Hourly:HandleSlashCommand(msg)
         self:Print("  " .. self:L("MSG_HELP_LOG"))
         self:Print("  " .. self:L("MSG_HELP_HISTORY"))
         self:Print("  " .. self:L("MSG_HELP_SAVE"))
+        self:Print("  " .. self:L("MSG_HELP_SHARE"))
+        self:Print("  " .. self:L("MSG_HELP_PIN"))
         self:Print("  " .. self:L("MSG_HELP_SCAN"))
         self:Print("  " .. self:L("MSG_HELP_LOCK"))
     end

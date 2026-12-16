@@ -1,9 +1,10 @@
 local addonName, Hourly = ...
 
 local minimapBtn = nil
+local ldbIcon = nil
 local isDragging = false
 
-local function UpdateMinimapPosition(btn, angleDeg)
+local function UpdateCustomMinimapPosition(btn, angleDeg)
     if not btn or not Minimap then return end
     local rad = math.rad(angleDeg or 220)
     local radius = ((Minimap:GetWidth() or 140) / 2) + 8
@@ -13,18 +14,91 @@ local function UpdateMinimapPosition(btn, angleDeg)
     btn:SetPoint("CENTER", Minimap, "CENTER", x, y)
 end
 
+local function HandleMinimapClick(button)
+    if button == "RightButton" then
+        if Hourly.ToggleSettingsFrame then
+            Hourly:ToggleSettingsFrame()
+        end
+    elseif button == "LeftButton" then
+        if IsShiftKeyDown and IsShiftKeyDown() then
+            Hourly:ResetSession(false)
+        else
+            Hourly.db.settings.showBar = not Hourly.db.settings.showBar
+            if Hourly.ApplyBarSettings then
+                Hourly:ApplyBarSettings()
+            end
+            if Hourly.RefreshSettingsUI then
+                Hourly:RefreshSettingsUI()
+            end
+        end
+    end
+end
+
 function Hourly:ApplyMinimapSettings()
+    local show = self.db and self.db.settings and self.db.settings.showMinimap
+
+    if ldbIcon then
+        self.db.settings.minimap = self.db.settings.minimap or {}
+        self.db.settings.minimap.hide = not show
+        if show then
+            ldbIcon:Show("Hourly")
+        else
+            ldbIcon:Hide("Hourly")
+        end
+        if ldbIcon.GetMinimapButton then
+            self.minimapButton = ldbIcon:GetMinimapButton("Hourly")
+        end
+        return
+    end
+
     if not minimapBtn then return end
-    if self.db.settings.showMinimap then
+    if show then
         minimapBtn:Show()
     else
         minimapBtn:Hide()
     end
-    UpdateMinimapPosition(minimapBtn, self.db.settings.minimapAngle)
+    UpdateCustomMinimapPosition(minimapBtn, self.db.settings.minimapAngle)
 end
 
 function Hourly:InitMinimap()
-    if minimapBtn or not Minimap then return end
+    if ldbIcon or minimapBtn then return end
+
+    -- Primary: Standard LibDataBroker-1.1 + LibDBIcon-1.0 (full Leatrix Plus, SexyMap, ElvUI, TitanPanel support!)
+    local LDB = LibStub and LibStub("LibDataBroker-1.1", true)
+    local LDBIcon = LibStub and LibStub("LibDBIcon-1.0", true)
+    if LDB and LDBIcon then
+        local dataObj = LDB:NewDataObject("Hourly", {
+            type = "launcher",
+            text = "Hourly",
+            icon = 133785, -- Interface\Icons\INV_Misc_Coin_02
+            OnClick = function(_, button)
+                HandleMinimapClick(button)
+            end,
+            OnTooltipShow = function(tooltip)
+                if tooltip then
+                    Hourly:PopulateSessionTooltip(tooltip, true)
+                end
+            end,
+        })
+
+        self.db.settings.minimap = self.db.settings.minimap or {
+            hide = not self.db.settings.showMinimap,
+            minimapPos = self.db.settings.minimapAngle or 220,
+        }
+        self.db.settings.minimap.hide = not self.db.settings.showMinimap
+
+        LDBIcon:Register("Hourly", dataObj, self.db.settings.minimap)
+        ldbIcon = LDBIcon
+        self.ldbDataObj = dataObj
+        if LDBIcon.GetMinimapButton then
+            self.minimapButton = LDBIcon:GetMinimapButton("Hourly")
+        end
+        self:ApplyMinimapSettings()
+        return
+    end
+
+    -- Fallback: Standalone minimap button when no addon provides LibDBIcon-1.0
+    if not Minimap then return end
 
     local btn = CreateFrame("Button", "HourlyMinimapButton", Minimap)
     btn:SetSize(31, 31)
@@ -32,29 +106,24 @@ function Hourly:InitMinimap()
     btn:SetFrameLevel(8)
     btn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
     btn:RegisterForDrag("LeftButton")
-    btn:SetHighlightTexture(136477) -- Interface\Minimap\UI-Minimap-ZoomButton-Highlight
+    btn:SetHighlightTexture(136477) -- UI-Minimap-ZoomButton-Highlight
 
-    -- Standard Minimap Ring Overlay (LibDBIcon-1.0 exact FileDataIDs & offsets)
-    local border = btn:CreateTexture(nil, "OVERLAY")
+    local icon = btn:CreateTexture("HourlyMinimapButtonIcon", "ARTWORK", nil, 1)
+    icon:SetSize(20, 20)
+    icon:SetPoint("CENTER", btn, "CENTER", 0, 1)
+    icon:SetTexture(133785) -- INV_Misc_Coin_02
+    if not icon:GetTexture() then
+        icon:SetTexture("Interface\\Icons\\INV_Misc_Coin_02")
+    end
+    icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    icon:SetVertexColor(1, 1, 1, 1)
+    btn.icon = icon
+
+    local border = btn:CreateTexture("HourlyMinimapButtonBorder", "OVERLAY", nil, 1)
     border:SetSize(53, 53)
-    border:SetTexture(136430) -- Interface\Minimap\MiniMap-TrackingBorder
+    border:SetTexture(136430) -- MiniMap-TrackingBorder
     border:SetPoint("TOPLEFT", btn, "TOPLEFT", 0, 0)
     btn.border = border
-
-    -- Dark circular backing
-    local bg = btn:CreateTexture(nil, "BACKGROUND")
-    bg:SetSize(20, 20)
-    bg:SetTexture(136467) -- Interface\Minimap\UI-Minimap-Background
-    bg:SetPoint("TOPLEFT", btn, "TOPLEFT", 7, -5)
-    btn.background = bg
-
-    -- Little Gold Coin Logo Icon (FileDataID 133785 = INV_Misc_Coin_02)
-    local icon = btn:CreateTexture(nil, "ARTWORK")
-    icon:SetSize(17, 17)
-    icon:SetTexture(133785)
-    icon:SetTexCoord(0.05, 0.95, 0.05, 0.95)
-    icon:SetPoint("TOPLEFT", btn, "TOPLEFT", 7, -6)
-    btn.icon = icon
 
     btn:SetScript("OnDragStart", function(selfBtn)
         isDragging = true
@@ -67,7 +136,7 @@ function Hourly:InitMinimap()
             cx, cy = cx / scale, cy / scale
             local angle = math.deg(math.atan2(cy - my, cx - mx))
             Hourly.db.settings.minimapAngle = angle
-            UpdateMinimapPosition(selfBtn, angle)
+            UpdateCustomMinimapPosition(selfBtn, angle)
         end)
     end)
 
@@ -77,23 +146,7 @@ function Hourly:InitMinimap()
     end)
 
     btn:SetScript("OnClick", function(_, button)
-        if button == "RightButton" then
-            if Hourly.ToggleSettingsFrame then
-                Hourly:ToggleSettingsFrame()
-            end
-        elseif button == "LeftButton" then
-            if IsShiftKeyDown and IsShiftKeyDown() then
-                Hourly:ResetSession(false)
-            else
-                Hourly.db.settings.showBar = not Hourly.db.settings.showBar
-                if Hourly.ApplyBarSettings then
-                    Hourly:ApplyBarSettings()
-                end
-                if Hourly.RefreshSettingsUI then
-                    Hourly:RefreshSettingsUI()
-                end
-            end
-        end
+        HandleMinimapClick(button)
     end)
 
     btn:SetScript("OnEnter", function(selfBtn)

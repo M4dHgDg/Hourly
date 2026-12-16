@@ -566,4 +566,161 @@ function Hourly:InitPricing()
             end
         end
     end)
+
+    self:InitTooltipPrices()
+    self:InitMobTooltipDropRate()
+end
+
+-- ============================================================================
+-- Item Tooltip Price Injection (Modern TooltipDataProcessor + Legacy Fallback)
+-- ============================================================================
+
+local function AppendHourlyTooltipPrice(tooltip, itemID, itemLink)
+    if not tooltip or not Hourly.db or not Hourly.db.settings.showItemTooltipPrices then return end
+    if tooltip ~= GameTooltip and tooltip ~= ItemRefTooltip and tooltip ~= ShoppingTooltip1 and tooltip ~= ShoppingTooltip2 then
+        return
+    end
+    if not itemID or Hourly.IsSecret(itemID) then return end
+
+    local _, _, quality, _, _, _, _, _, _, _, sellPrice, _, _, bindType = Hourly.GetItemInfoCompat(itemLink or itemID)
+    if quality == nil then
+        _, _, quality, _, _, _, _, _, _, _, sellPrice, _, _, bindType = Hourly.GetItemInfoCompat(itemID)
+    end
+
+    local rec = Hourly.db.prices and Hourly.db.prices[itemID]
+    local vendor = (sellPrice and sellPrice > 0) and math.floor(sellPrice) or ((rec and rec.vendor) or 0)
+
+    local ahRaw = (rec and rec.ah) or 0
+    local ahUpdated = rec and rec.ahUpdated or 0
+    if ahRaw <= 0 and quality ~= 0 and bindType ~= BIND_ON_PICKUP then
+        ahRaw = Hourly:GetExternalAHPrice(itemID, itemLink)
+    end
+
+    if vendor <= 0 and ahRaw <= 0 then return end
+
+    local parts = {}
+    if ahRaw > 0 and quality ~= 0 and bindType ~= BIND_ON_PICKUP then
+        local ageStr = (ahUpdated and ahUpdated > 0) and (" |cff888888(" .. Hourly:FormatRelativeTime(ahUpdated) .. ")|r") or ""
+        table.insert(parts, "|cff55ff55AH:|r " .. Hourly:FormatMoney(ahRaw, true) .. ageStr)
+    end
+    if vendor > 0 then
+        table.insert(parts, "|cffccccccVendor:|r " .. Hourly:FormatMoney(vendor, true))
+    end
+
+    if #parts > 0 then
+        tooltip:AddDoubleLine("|cffffd100Hourly|r", table.concat(parts, "  |cff555555|| |r"))
+    end
+end
+
+function Hourly:InitTooltipPrices()
+    if self._tooltipPricesInit then return end
+    self._tooltipPricesInit = true
+
+    if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and Enum and Enum.TooltipDataType and Enum.TooltipDataType.Item then
+        TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, function(tooltip, data)
+            if not data or Hourly.IsSecret(data) then return end
+            local itemID = data.id
+            local itemLink = data.hyperlink
+            if not itemID and itemLink and not Hourly.IsSecret(itemLink) then
+                itemID = tonumber(itemLink:match("item:(%d+)"))
+            end
+            if itemID then
+                AppendHourlyTooltipPrice(tooltip, itemID, itemLink)
+            end
+        end)
+    elseif GameTooltip and GameTooltip.HookScript then
+        GameTooltip:HookScript("OnTooltipSetItem", function(tooltip)
+            if not tooltip.GetItem then return end
+            local _, link = tooltip:GetItem()
+            if link and not Hourly.IsSecret(link) then
+                local itemID = tonumber(link:match("item:(%d+)"))
+                if itemID then
+                    AppendHourlyTooltipPrice(tooltip, itemID, link)
+                end
+            end
+        end)
+    end
+end
+
+-- ============================================================================
+-- Mob Tooltip Pinned Item Drop Rate Estimate (TooltipDataProcessor + Legacy)
+-- ============================================================================
+
+local function AppendMobDropTooltip(tooltip, unit)
+    if tooltip ~= GameTooltip then return end
+    if not Hourly.db or not Hourly.db.settings.showMobTooltipDropRate then return end
+    local s = Hourly.db.settings
+    local pinID = s.pinnedItemID
+    if not pinID or pinID <= 0 then return end
+
+    unit = unit or "mouseover"
+    if UnitIsPlayer then
+        local okP, isPlayer = pcall(UnitIsPlayer, unit)
+        if okP and not Hourly.IsSecret(isPlayer) and isPlayer then return end
+    end
+    if UnitIsFriend then
+        local okF, isFriend = pcall(UnitIsFriend, "player", unit)
+        if okF and not Hourly.IsSecret(isFriend) and isFriend then return end
+    end
+
+    local mobName = nil
+    if tooltip.GetUnit then
+        local okU, n = pcall(tooltip.GetUnit, tooltip)
+        if okU and n and not Hourly.IsSecret(n) and n ~= "" then
+            mobName = n
+        end
+    end
+    if not mobName and UnitName then
+        local okN, n = pcall(UnitName, unit)
+        if okN and n and not Hourly.IsSecret(n) and n ~= "" then
+            mobName = n
+        end
+    end
+    if not mobName then return end
+
+    local drops, kills, pct, isMobSpecific = Hourly:GetMobDropEstimate(mobName, pinID)
+    if not kills or kills <= 0 then return end
+
+    local pinName = (s.pinnedItemName ~= "" and s.pinnedItemName) or ("Item #" .. tostring(pinID))
+    local pinIcon = (s.pinnedItemIcon and s.pinnedItemIcon ~= 0) and s.pinnedItemIcon or Hourly.ICON_TEXTURE
+    local iconStr = "|T" .. tostring(pinIcon) .. ":13:13:0:0|t "
+
+    if isMobSpecific then
+        local pctColor = (pct > 0) and "|cff55ff55" or "|cffaaaaaa"
+        tooltip:AddDoubleLine(
+            "|cffffd100Hourly|r " .. iconStr .. pinName,
+            string.format("%s%.1f%%|r |cffaaaaaa(%d/%d kills)|r", pctColor, pct, drops, kills)
+        )
+    else
+        tooltip:AddDoubleLine(
+            "|cffffd100Hourly|r " .. iconStr .. pinName,
+            string.format("|cffffd100~%.1f%%|r |cffaaaaaa(session %d/%d)|r", pct, drops, kills)
+        )
+    end
+end
+
+function Hourly:InitMobTooltipDropRate()
+    if self._mobTooltipInit then return end
+    self._mobTooltipInit = true
+
+    if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and Enum and Enum.TooltipDataType and Enum.TooltipDataType.Unit then
+        TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Unit, function(tooltip, data)
+            if not tooltip or Hourly.IsSecret(data) then return end
+            local unit = "mouseover"
+            if tooltip.GetUnit then
+                local ok, _, u = pcall(tooltip.GetUnit, tooltip)
+                if ok and u and not Hourly.IsSecret(u) then unit = u end
+            end
+            AppendMobDropTooltip(tooltip, unit)
+        end)
+    elseif GameTooltip and GameTooltip.HookScript then
+        GameTooltip:HookScript("OnTooltipSetUnit", function(tooltip)
+            local unit = "mouseover"
+            if tooltip.GetUnit then
+                local ok, _, u = pcall(tooltip.GetUnit, tooltip)
+                if ok and u and not Hourly.IsSecret(u) then unit = u end
+            end
+            AppendMobDropTooltip(tooltip, unit)
+        end)
+    end
 end
