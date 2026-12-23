@@ -1,5 +1,11 @@
 local addonName, Hourly = ...
 
+-- Native WoW Keybinding globals
+BINDING_HEADER_HOURLY = "Hourly"
+BINDING_NAME_HOURLY_PAUSE = "Pause / Resume Session"
+BINDING_NAME_HOURLY_RESET = "Reset Session"
+BINDING_NAME_HOURLY_TOGGLE = "Show / Hide 1-Line Bar"
+
 Hourly.Strings = {
     ADDON_TITLE = "Hourly",
     LOADED_MSG = "loaded! Type /hourly for settings.",
@@ -32,13 +38,10 @@ Hourly.Strings = {
     LABEL_GATHERING = "Gathering & Fishing (All-Time)",
     LABEL_DISENCHANT = "Disenchanting (All-Time)",
     LABEL_HALL_OF_FAME = "Hall of Fame (Personal Bests)",
-    LABEL_FREE_BAGS = "Free Bag Slots",
     SHORT_PP = "PP",
     SHORT_TIPS = "Tips",
     SHORT_INST = "Inst",
     SHORT_GOAL = "Goal",
-    SHORT_BAGS = "bags",
-    SHORT_BAGS_FULL = "BAGS FULL!",
     MAX_LEVEL = "Max",
     PAUSED_TAG = "Paused",
     AUTO_PAUSED_TAG = "AFK",
@@ -51,6 +54,7 @@ Hourly.Strings = {
     SESSION_TIME = "Session Time",
     TOTAL_GOLD = "Total Value",
     NET_GOLD = "Net Profit",
+    VENDOR_FLOOR = "Vendor Floor",
     AH_LOOT_VALUE = "AH Items",
     VENDOR_LOOT_VALUE = "Vendor Items",
     RAW_GOLD = "Raw Gold (coins/quests)",
@@ -66,13 +70,14 @@ Hourly.Strings = {
     AH_ITEMS_COUNT = "%d items",
     AH_NEVER_SCANNED = "Not scanned yet (visit the AH)",
     AH_LAST_SCAN = "Last AH update: %s ago",
-    RECENT_LOOT = "Top / Recent Loot",
+    RECENT_LOOT = "Top Loot (by Value)",
     NO_LOOT_YET = "No items looted in this session yet.",
 
     -- Price sources
     SRC_AH = "AH",
     SRC_VENDOR = "Vendor",
     SRC_EXTERNAL = "AH*",
+    SRC_EXCLUDED = "Excl",
 
     -- Play/Pause button tooltips
     TT_CLICK_PAUSE = "Click to Pause tracking",
@@ -106,7 +111,6 @@ Hourly.Strings = {
     SEC_PINNED_MISC = "Target Item Watch (Material / Fish / Ore)",
     SEC_PROF_MISC = "Profession Extras (All-Time)",
     SEC_HOF_MISC = "Hall of Fame (Personal Bests)",
-    SEC_QOL_MISC = "Farm QoL & Bag Alerts",
     SEC_TRACKING_MISC = "Kills & Instance Tracking",
     SEC_TOOLS_MISC = "Maintenance Tools",
 
@@ -127,6 +131,8 @@ Hourly.Strings = {
     OPT_SHOW_BAR = "Show 1-line bar",
     OPT_LOCK_BAR = "Lock bar position",
     OPT_SHOW_MINIMAP = "Show minimap coin icon",
+    OPT_COLORBLIND = "Text-only money (12g 34s instead of coin icons)",
+    OPT_STEADY_GPH = "Smooth early G/h (~10m baseline, prevents early spikes)",
     OPT_SCALE = "Bar scale",
     OPT_BG_ALPHA = "Background opacity",
     OPT_LOOT_SCALE = "Loot Log scale",
@@ -135,13 +141,17 @@ Hourly.Strings = {
     OPT_AH_CUT = "Subtract 5% Auction House cut from AH prices",
     OPT_INCLUDE_RAW = "Include raw gold (looted coins & quest rewards)",
     OPT_DEDUCT_EXPENSES = "Net Profit mode (deduct repair, vendor & flight costs)",
+    OPT_STALE_AH = "Fall back to Vendor if AH price is older than 7 days",
+    OPT_BOE_GEAR_VENDOR = "Value BoE Weapons/Armor at Vendor price",
     OPT_ITEM_TOOLTIP = "Show Hourly AH & Vendor prices in item tooltips",
     OPT_AUTO_SCAN_AH = "Auto-update AH prices when opening AH",
     OPT_NOTIFY_AH = "Chat notification on AH price updates",
     PRICING_RULE_NOTE = "Gray & Soulbound items always use Vendor price; White+ tradeable items use AH price (or Vendor if higher).",
-    OPT_BIG_DROP = "Enable Big Drop toast & chat alert above:",
-    OPT_BIG_DROP_SOUND = "Play coin sound on Big Drop",
+    OPT_BIG_DROP = "3-Tier Big Drop alerts (Nice / Great / Huge):",
+    OPT_BIG_DROP_SOUND = "Play tiered sound on Big Drop",
     BTN_TEST_ALERT = "Test",
+    BTN_CLEAR_OVERRIDES = "Clear Overrides",
+    OVERRIDES_COUNT_FMT = "Item overrides: %d (right-click any Loot Log row to set)",
 
     -- Session & Goals options
     OPT_AUTO_START = "Auto-start timer on first loot/XP/honor/rep",
@@ -174,10 +184,9 @@ Hourly.Strings = {
     OPT_TRACK_DE = "Track Disenchant profit (auto-adjusts looted items)",
     BTN_RESET_PROFS = "Reset Prof Stats",
     BTN_RESET_HOF = "Reset Records",
-    OPT_BAG_WARN = "Warn on bar when free bag slots <=",
-    OPT_BAG_WARN_SOUND = "Play alert sound when bags get low",
     OPT_TRACK_INST = "Track Dungeon / Raid Lockouts (5/hour)",
     OPT_SHOW_KILLS_TT = "Show Kills/hour & Kills to Level in tooltip",
+    OPT_SHOW_MAP_STATS = "Show zone farm stats when hovering World Map",
     HOF_ALLTIME_GOLD = "All-Time Farmed:",
     HOF_ALLTIME_KILLS = "All-Time Kills:",
     HOF_BEST_DROP = "Best Drop Ever:",
@@ -189,7 +198,15 @@ Hourly.Strings = {
     GATHER_SKIN = "Skinning",
     GATHER_FISH = "Fishing",
     DE_PROFIT_FMT = "%d DEs | Net: %s",
-    LOOT_HINT_PIN = "Right-click row: Pin / Unpin item",
+    LOOT_HINT_PIN = "Right-click row: Pin / Vendor-Only / Exclude / Remove",
+    MENU_PIN_ITEM = "Pin Target Item to Bar",
+    MENU_UNPIN_ITEM = "Unpin Target Item",
+    MENU_SET_VENDOR = "Always Use Vendor Price",
+    MENU_SET_EXCLUDE = "Exclude Item (0g)",
+    MENU_CLEAR_OVERRIDE = "Clear Price Override (Auto)",
+    MENU_REMOVE_ENTRY = "Remove from Session",
+    BTN_EXPORT = "Export",
+    EXPORT_TITLE = "Hourly - Export TSV (Ctrl+C to copy)",
 
     -- Buttons
     BTN_RESET_SESSION = "Reset",
@@ -214,6 +231,14 @@ Hourly.Strings = {
     SORT_VALUE = "Value",
     SORT_RECENT = "Recent",
     SORT_QTY = "Qty",
+    CAT_ALL = "All",
+    CAT_LOOT = "Loot",
+    CAT_MINING = "Mine",
+    CAT_HERB = "Herb",
+    CAT_SKIN = "Skin",
+    CAT_FISH = "Fish",
+    CAT_PP = "PP",
+    CAT_DE = "DE",
 
     -- History & Compare window
     HISTORY_TITLE = "Hourly - Farm History & Compare",
@@ -246,9 +271,15 @@ Hourly.Strings = {
     TOP_DROPS = "Top Drops",
 
     -- Alerts & Chat messages
-    BIG_DROP_TITLE = "BIG DROP!",
+    BIG_DROP_TITLE = "NICE DROP!",
+    BIG_DROP_GREAT = "GREAT DROP!",
+    BIG_DROP_HUGE = "HUGE DROP!",
     GOAL_REACHED_TITLE = "GOAL REACHED!",
-    MSG_BIG_DROP = "|cffffd100BIG DROP!|r %s (%s [%s])",
+    MSG_BIG_DROP = "|cffffd100%s|r %s (%s [%s])",
+    MSG_OVERRIDE_SET = "Item override saved: %s -> %s",
+    MSG_OVERRIDE_CLEARED = "Cleared price override for %s.",
+    MSG_OVERRIDES_CLEARED = "All per-item price overrides cleared.",
+    MSG_ENTRY_REMOVED = "Removed %s from current session.",
     MSG_GOAL_REACHED = "|cff55ff55GOAL REACHED!|r Target achieved: %s",
     MSG_SESSION_RESET = "Session reset.",
     MSG_SESSION_RESTORED = "Restored session (%s, %s/h).",
@@ -272,7 +303,6 @@ Hourly.Strings = {
     MSG_ITEM_PINNED = "Pinned target item: %s",
     MSG_ITEM_UNPINNED = "Cleared pinned target item.",
     MSG_PIN_NOT_FOUND = "Could not find item '%s'. Try an item link, ID, or loot it first.",
-    MSG_BAG_LOW = "|cffff6655Low bag space!|r Only %d free slot(s) remaining.",
     MSG_SHARED_CHAT = "Shared summary to %s.",
     MSG_AH_SCAN_START = "Updating AH prices...",
     MSG_AH_SCAN_DONE = "AH prices updated: %d items (%d total cached).",

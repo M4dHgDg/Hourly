@@ -6,7 +6,12 @@ local playPauseBtn = nil
 local textLabel = nil
 local lootLogFrame = nil
 local lootLogRows = {}
+local lootContextMenu = nil
+local exportFrame = nil
 local toastFrame = nil
+local pendingSoundTier = 0
+local pendingSoundID = nil
+local pendingSoundScheduled = false
 
 local BAR_BACKDROP = {
     bgFile = "Interface\\Buttons\\WHITE8x8",
@@ -131,6 +136,9 @@ function Hourly:PopulateSessionTooltip(tooltip, isMinimap)
     tooltip:AddDoubleLine("|cffffd100" .. self:L("LABEL_GPH") .. ":|r", self:FormatMoney(m.gph, false))
     local totalLabel = s.deductExpenses and self:L("NET_GOLD") or self:L("TOTAL_GOLD")
     tooltip:AddDoubleLine("|cffcccccc" .. totalLabel .. ":|r", self:FormatMoney(m.totalGold, false))
+    if (m.ahLootGold or 0) > 0 and m.vendorFloor ~= nil then
+        tooltip:AddDoubleLine("  |cff999999" .. self:L("VENDOR_FLOOR") .. ":|r", "|cffcccccc" .. self:FormatMoney(m.vendorFloor, false) .. "|r")
+    end
     tooltip:AddDoubleLine(
         "  |cff55ff55" .. self:L("AH_LOOT_VALUE") .. " (" .. m.ahItemsCount .. "):|r",
         self:FormatMoney(m.ahLootGold, false)
@@ -314,14 +322,6 @@ function Hourly:PopulateSessionTooltip(tooltip, isMinimap)
         end
     end
 
-    -- Gathering / Disenchant / Free Bags quick summary
-    local freeBags = self:GetFreeBagSlots()
-    if freeBags ~= nil and s.showBagWarning and freeBags <= (tonumber(s.bagWarningThreshold) or 3) then
-        tooltip:AddLine(" ")
-        local bCol = (freeBags == 0) and "|cffff3333" or "|cffff6655"
-        tooltip:AddDoubleLine(bCol .. self:L("LABEL_FREE_BAGS") .. ":|r", bCol .. tostring(freeBags) .. "|r")
-    end
-
     -- AH Cache status
     tooltip:AddLine(" ")
     local ahCount = (self.db.ahMeta and self.db.ahMeta.itemCount) or 0
@@ -336,8 +336,8 @@ function Hourly:PopulateSessionTooltip(tooltip, isMinimap)
         tooltip:AddLine("  |cff888888" .. self:L("AH_NEVER_SCANNED") .. "|r")
     end
 
-    -- Top looted items (up to 5, using current sort)
-    local log = self:GetSortedLootLog()
+    -- Top looted items (always top 5 by Value, regardless of Loot Log's Qty/Recent sort)
+    local log = self:GetSortedLootLog("value", "all")
     if #log > 0 then
         tooltip:AddLine(" ")
         tooltip:AddLine("|cffffd100" .. self:L("RECENT_LOOT") .. ":|r")
@@ -345,9 +345,20 @@ function Hourly:PopulateSessionTooltip(tooltip, isMinimap)
         for i = 1, shown do
             local entry = log[i]
             local qtyStr = entry.count > 1 and (" x" .. entry.count) or ""
-            local srcColor = (entry.source == "AH" or entry.source == "EXTERNAL") and "|cff55ff55" or "|cffaaaaaa"
-            local srcTag = entry.source == "AH" and self:L("SRC_AH")
-                or (entry.source == "EXTERNAL" and self:L("SRC_EXTERNAL") or self:L("SRC_VENDOR"))
+            local srcColor, srcTag
+            if entry.source == "EXCLUDED" then
+                srcColor = "|cffff6655"
+                srcTag = self:L("SRC_EXCLUDED")
+            elseif entry.source == "AH" then
+                srcColor = "|cff55ff55"
+                srcTag = self:L("SRC_AH")
+            elseif entry.source == "EXTERNAL" then
+                srcColor = "|cff55ff55"
+                srcTag = self:L("SRC_EXTERNAL")
+            else
+                srcColor = "|cffaaaaaa"
+                srcTag = self:L("SRC_VENDOR")
+            end
             tooltip:AddDoubleLine(
                 "  " .. (entry.link or entry.name) .. qtyStr,
                 srcColor .. "[" .. srcTag .. "]|r " .. self:FormatMoney(entry.totalValue, true)
@@ -384,7 +395,9 @@ function Hourly:BuildDisplayString()
     local perHour = self:L("PER_HOUR")
 
     if s.showGoldPerHour then
-        table.insert(parts, self:FormatMoney(m.gph, true) .. "|cffcccccc" .. perHour .. "|r")
+        local gVal = (m.displayGph ~= nil) and m.displayGph or m.gph
+        local tilde = m.isSteadyGph and "|cffaaaaaa~|r" or ""
+        table.insert(parts, tilde .. self:FormatMoney(gVal, true) .. "|cffcccccc" .. perHour .. "|r")
     end
 
     if s.showPickPocketTotal then
@@ -456,17 +469,6 @@ function Hourly:BuildDisplayString()
     end
 
     local line = table.concat(parts, " |cff666666|| |r")
-    if s.showBagWarning then
-        local freeBags = self:GetFreeBagSlots()
-        local thresh = math.max(1, tonumber(s.bagWarningThreshold) or 3)
-        if freeBags ~= nil and freeBags <= thresh then
-            if freeBags == 0 then
-                line = line .. " |cffff3333[" .. self:L("SHORT_BAGS_FULL") .. "]|r"
-            else
-                line = line .. " |cffff6655[" .. tostring(freeBags) .. " " .. self:L("SHORT_BAGS") .. "]|r"
-            end
-        end
-    end
     if m.paused then
         line = line .. " |cffff8800[" .. GetPauseTag(m) .. "]|r"
     end
@@ -578,12 +580,24 @@ local function GetOrCreateToastFrame()
     f._timer = 0
     f._holdSec = 3.6
     f._fadeSec = 0.9
+    f._hovered = false
 
+    f:SetScript("OnEnter", function(selfFrame)
+        selfFrame._hovered = true
+        selfFrame:SetAlpha(1.0)
+    end)
+    f:SetScript("OnLeave", function(selfFrame)
+        selfFrame._hovered = false
+    end)
     f:SetScript("OnMouseUp", function(selfFrame)
         selfFrame:Hide()
     end)
 
     f:SetScript("OnUpdate", function(selfFrame, elapsed)
+        if selfFrame._hovered then
+            selfFrame:SetAlpha(1.0)
+            return
+        end
         selfFrame._timer = selfFrame._timer + elapsed
         if selfFrame._timer <= selfFrame._holdSec then
             selfFrame:SetAlpha(1.0)
@@ -607,28 +621,228 @@ local function PlaySoundSafe(soundID)
     end
 end
 
-function Hourly:ShowBigDropAlert(itemText, itemIcon, totalValue, source, count)
+-- Per-frame AoE sound coalescing: plays only the highest-tier sound once per frame
+local function QueueTierSound(tier, soundID)
+    if not soundID then return end
+    if tier >= pendingSoundTier then
+        pendingSoundTier = tier
+        pendingSoundID = soundID
+    end
+    if not pendingSoundScheduled then
+        pendingSoundScheduled = true
+        local function Flush()
+            local sid = pendingSoundID
+            pendingSoundTier = 0
+            pendingSoundID = nil
+            pendingSoundScheduled = false
+            PlaySoundSafe(sid)
+        end
+        if C_Timer and C_Timer.After then
+            C_Timer.After(0, Flush)
+        else
+            Flush()
+        end
+    end
+end
+
+function Hourly:ShowBigDropAlert(itemText, itemIcon, totalValue, source, count, tier)
+    tier = tonumber(tier) or 1
     local srcTag = (source == "AH") and self:L("SRC_AH")
         or ((source == "EXTERNAL") and self:L("SRC_EXTERNAL") or self:L("SRC_VENDOR"))
     local qtyStr = (count and count > 1) and (" x" .. tostring(count)) or ""
     local displayItem = (itemText or "Item") .. qtyStr
     local valStr = self:FormatMoney(totalValue or 0, true)
 
-    self:Print(string.format(self:L("MSG_BIG_DROP"), displayItem, valStr, srcTag))
+    local titleText, titleColor, br, bg, bb, holdSec, soundID
+    if tier >= 3 then
+        titleText = self:L("BIG_DROP_HUGE")
+        titleColor = "|cffff8000"
+        br, bg, bb = 1.0, 0.50, 0.0
+        holdSec = 6.5
+        soundID = (SOUNDKIT and (SOUNDKIT.UI_EPICLOOT_TOAST or SOUNDKIT.RAID_WARNING)) or 31578
+    elseif tier == 2 then
+        titleText = self:L("BIG_DROP_GREAT")
+        titleColor = "|cffa335ee"
+        br, bg, bb = 0.64, 0.21, 0.93
+        holdSec = 4.8
+        soundID = (SOUNDKIT and SOUNDKIT.READY_CHECK) or 8960
+    else
+        titleText = self:L("BIG_DROP_TITLE")
+        titleColor = "|cffffd100"
+        br, bg, bb = 1.0, 0.82, 0.20
+        holdSec = 3.6
+        soundID = (SOUNDKIT and SOUNDKIT.LOOT_WINDOW_COIN_SOUND) or 120
+    end
+
+    self:Print(string.format(self:L("MSG_BIG_DROP"), titleText, displayItem, valStr, srcTag))
 
     if self.db and self.db.settings and self.db.settings.bigDropSound then
-        local sid = (SOUNDKIT and SOUNDKIT.LOOT_WINDOW_COIN_SOUND) or 120
-        PlaySoundSafe(sid)
+        QueueTierSound(tier, soundID)
     end
 
     local f = GetOrCreateToastFrame()
-    f:SetBackdropBorderColor(1.0, 0.82, 0.20, 1.0)
+    f:SetBackdropBorderColor(br, bg, bb, 1.0)
     f.icon:SetTexture(itemIcon or self.ICON_TEXTURE)
-    f.title:SetText("|cffffd100" .. self:L("BIG_DROP_TITLE") .. "|r  " .. valStr .. " |cffaaaaaa[" .. srcTag .. "]|r")
+    f.title:SetText(titleColor .. titleText .. "|r  " .. valStr .. " |cffaaaaaa[" .. srcTag .. "]|r")
     f.sub:SetText(displayItem)
+    f._holdSec = holdSec
     f._timer = 0
     f:SetAlpha(1.0)
     f:Show()
+end
+
+-- ============================================================================
+-- Copyable TSV Export Dialog (Loot Log & Farm History)
+-- ============================================================================
+
+function Hourly:ShowExportDialog(titleText, tsvText)
+    if not exportFrame then
+        local f = CreateFrame("Frame", "HourlyExportFrame", UIParent, "BackdropTemplate")
+        f:SetSize(540, 360)
+        f:SetPoint("CENTER", UIParent, "CENTER", 0, 20)
+        f:SetFrameStrata("FULLSCREEN_DIALOG")
+        f:SetMovable(true)
+        f:EnableMouse(true)
+        f:SetClampedToScreen(true)
+        f:RegisterForDrag("LeftButton")
+        f:SetScript("OnDragStart", f.StartMoving)
+        f:SetScript("OnDragStop", f.StopMovingOrSizing)
+        f:SetBackdrop(BAR_BACKDROP)
+        f:SetBackdropColor(0.06, 0.06, 0.08, 0.96)
+        f:SetBackdropBorderColor(0.75, 0.60, 0.18, 0.95)
+        if UISpecialFrames then table.insert(UISpecialFrames, "HourlyExportFrame") end
+
+        f.title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        f.title:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -12)
+
+        local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+        closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -2, -2)
+
+        local sf = CreateFrame("ScrollFrame", "HourlyExportScroll", f, "UIPanelScrollFrameTemplate")
+        sf:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -36)
+        sf:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -32, 14)
+
+        local eb = CreateFrame("EditBox", "HourlyExportEditBox", sf)
+        eb:SetMultiLine(true)
+        eb:SetFontObject("ChatFontSmall")
+        eb:SetWidth(490)
+        eb:SetAutoFocus(false)
+        eb:SetScript("OnEscapePressed", function() f:Hide() end)
+        sf:SetScrollChild(eb)
+        f.editBox = eb
+
+        exportFrame = f
+        Hourly.exportFrame = f
+    end
+
+    exportFrame.title:SetText("|cffffd100" .. (titleText or self:L("EXPORT_TITLE")) .. "|r")
+    exportFrame.editBox:SetText(tsvText or "")
+    exportFrame:Show()
+    if exportFrame.editBox.HighlightText then
+        pcall(exportFrame.editBox.HighlightText, exportFrame.editBox)
+    end
+    if exportFrame.editBox.SetFocus then
+        pcall(exportFrame.editBox.SetFocus, exportFrame.editBox)
+    end
+end
+
+-- ============================================================================
+-- Taint-Free Right-Click Context Menu for Loot Log Rows
+-- ============================================================================
+
+local function ShowLootRowContextMenu(row, entry)
+    if not entry then return end
+    if not lootContextMenu then
+        local m = CreateFrame("Frame", "HourlyLootRowMenu", UIParent, "BackdropTemplate")
+        m:SetSize(188, 108)
+        m:SetFrameStrata("FULLSCREEN_DIALOG")
+        m:SetClampedToScreen(true)
+        m:EnableMouse(true)
+        m:SetBackdrop(BAR_BACKDROP)
+        m:SetBackdropColor(0.08, 0.08, 0.11, 0.97)
+        m:SetBackdropBorderColor(0.80, 0.65, 0.22, 0.98)
+        if UISpecialFrames then table.insert(UISpecialFrames, "HourlyLootRowMenu") end
+
+        m.buttons = {}
+        for idx = 1, 4 do
+            local b = CreateFrame("Button", nil, m)
+            b:SetSize(176, 22)
+            b:SetPoint("TOPLEFT", m, "TOPLEFT", 6, -6 - ((idx - 1) * 24))
+            local hl = b:CreateTexture(nil, "HIGHLIGHT")
+            hl:SetAllPoints()
+            hl:SetColorTexture(1, 0.82, 0.20, 0.22)
+            b.lbl = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            b.lbl:SetPoint("LEFT", b, "LEFT", 6, 0)
+            b.lbl:SetJustifyH("LEFT")
+            m.buttons[idx] = b
+        end
+        m:Hide()
+        lootContextMenu = m
+        Hourly.lootContextMenu = m
+    end
+
+    local m = lootContextMenu
+    local isPinned = Hourly.db and Hourly.db.settings.pinnedItemID == entry.itemID
+    local curOverride = Hourly:GetItemOverride(entry.itemID)
+    local entryCat = entry.category or (entry.fromPickPocket and "pickpocket" or "loot")
+
+    -- 1) Pin / Unpin
+    m.buttons[1].lbl:SetText("|cff55ff99" .. Hourly:L(isPinned and "MENU_UNPIN_ITEM" or "MENU_PIN_ITEM") .. "|r")
+    m.buttons[1]:SetScript("OnClick", function()
+        m:Hide()
+        if isPinned then
+            Hourly:ClearPinnedItem(false)
+        else
+            Hourly:SetPinnedItem(entry.itemID, entry.name, entry.icon, entry.link, false)
+        end
+    end)
+
+    -- 2) Always Vendor-Only / Clear Override
+    if curOverride == "vendor" then
+        m.buttons[2].lbl:SetText("|cffffd100" .. Hourly:L("MENU_CLEAR_OVERRIDE") .. "|r")
+        m.buttons[2]:SetScript("OnClick", function()
+            m:Hide()
+            Hourly:SetItemOverride(entry.itemID, nil, entry.link or entry.name)
+        end)
+    else
+        m.buttons[2].lbl:SetText("|cffffaa33" .. Hourly:L("MENU_SET_VENDOR") .. "|r")
+        m.buttons[2]:SetScript("OnClick", function()
+            m:Hide()
+            Hourly:SetItemOverride(entry.itemID, "vendor", entry.link or entry.name)
+        end)
+    end
+
+    -- 3) Exclude (0g) / Clear Override
+    if curOverride == "exclude" then
+        m.buttons[3].lbl:SetText("|cffffd100" .. Hourly:L("MENU_CLEAR_OVERRIDE") .. "|r")
+        m.buttons[3]:SetScript("OnClick", function()
+            m:Hide()
+            Hourly:SetItemOverride(entry.itemID, nil, entry.link or entry.name)
+        end)
+    else
+        m.buttons[3].lbl:SetText("|cffff8866" .. Hourly:L("MENU_SET_EXCLUDE") .. "|r")
+        m.buttons[3]:SetScript("OnClick", function()
+            m:Hide()
+            Hourly:SetItemOverride(entry.itemID, "exclude", entry.link or entry.name)
+        end)
+    end
+
+    -- 4) Remove single row from session
+    m.buttons[4].lbl:SetText("|cffff5555" .. Hourly:L("MENU_REMOVE_ENTRY") .. "|r")
+    m.buttons[4]:SetScript("OnClick", function()
+        m:Hide()
+        Hourly:RemoveLootLogEntry(entry.itemID, entryCat)
+    end)
+
+    m:ClearAllPoints()
+    if GetCursorPosition and UIParent and UIParent.GetEffectiveScale then
+        local cx, cy = GetCursorPosition()
+        local scale = UIParent:GetEffectiveScale() or 1
+        m:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", cx / scale + 6, cy / scale)
+    else
+        m:SetPoint("TOPLEFT", row, "BOTTOMLEFT", 10, 0)
+    end
+    m:Show()
 end
 
 function Hourly:ShowGoalReachedBanner(targetText)
@@ -682,6 +896,38 @@ local function CreateSortBtn(parent, width, mode)
 
     btn:SetScript("OnClick", function()
         Hourly.db.settings.lootLogSort = mode
+        Hourly:RefreshLootLog()
+    end)
+    return btn
+end
+
+local CATEGORY_SPECS = {
+    { key = "all",        locale = "CAT_ALL",    width = 34, badge = nil },
+    { key = "loot",       locale = "CAT_LOOT",   width = 40, badge = nil },
+    { key = "mining",     locale = "CAT_MINING", width = 42, badge = "|cffcccccc[Mine]|r " },
+    { key = "herbalism",  locale = "CAT_HERB",   width = 42, badge = "|cff55ff55[Herb]|r " },
+    { key = "skinning",   locale = "CAT_SKIN",   width = 40, badge = "|cffffcc88[Skin]|r " },
+    { key = "fishing",    locale = "CAT_FISH",   width = 38, badge = "|cff66ccff[Fish]|r " },
+    { key = "pickpocket", locale = "CAT_PP",     width = 32, badge = "|cfffff468[PP]|r " },
+    { key = "disenchant", locale = "CAT_DE",     width = 32, badge = "|cffb388ff[DE]|r " },
+}
+
+local CATEGORY_BADGES = {}
+for _, sp in ipairs(CATEGORY_SPECS) do
+    if sp.badge then CATEGORY_BADGES[sp.key] = sp.badge end
+end
+
+local function CreateCategoryBtn(parent, width, catKey)
+    local btn = CreateFrame("Button", nil, parent, "BackdropTemplate")
+    btn:SetSize(width, 17)
+    btn:SetBackdrop(BAR_BACKDROP)
+
+    local lbl = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    lbl:SetPoint("CENTER", btn, "CENTER", 0, 0)
+    btn.label = lbl
+
+    btn:SetScript("OnClick", function()
+        Hourly.db.settings.lootLogCategory = catKey
         Hourly:RefreshLootLog()
     end)
     return btn
@@ -778,16 +1024,37 @@ local function CreateLootLogFrame()
     f.btnSortQty = CreateSortBtn(f, 44, "qty")
     f.btnSortQty:SetPoint("LEFT", f.btnSortRecent, "RIGHT", 4, 0)
 
-    -- Quick History button top-right below Close
+    -- Quick History + Export buttons top-right below Close
     f.historyBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    f.historyBtn:SetSize(88, 19)
+    f.historyBtn:SetSize(74, 19)
     f.historyBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, -31)
     f.historyBtn:SetScript("OnClick", function()
         if Hourly.ToggleHistoryFrame then Hourly:ToggleHistoryFrame() end
     end)
 
+    f.exportBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    f.exportBtn:SetSize(56, 19)
+    f.exportBtn:SetPoint("RIGHT", f.historyBtn, "LEFT", -4, 0)
+    f.exportBtn:SetScript("OnClick", function()
+        Hourly:ShowExportDialog(Hourly:L("EXPORT_TITLE"), Hourly:BuildSessionTSV())
+    end)
+
+    -- Category filter strip (All | Loot | Mine | Herb | Skin | Fish | PP | DE)
+    f.catButtons = {}
+    local prevCat = nil
+    for _, sp in ipairs(CATEGORY_SPECS) do
+        local cbtn = CreateCategoryBtn(f, sp.width, sp.key)
+        if not prevCat then
+            cbtn:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -56)
+        else
+            cbtn:SetPoint("LEFT", prevCat, "RIGHT", 3, 0)
+        end
+        f.catButtons[sp.key] = cbtn
+        prevCat = cbtn
+    end
+
     -- Column headers
-    local hdrY = -56
+    local hdrY = -78
     f.colItem = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     f.colItem:SetPoint("TOPLEFT", f, "TOPLEFT", 14, hdrY)
 
@@ -894,11 +1161,25 @@ function Hourly:RefreshLootLog()
     lootLogFrame.btnSortRecent.label:SetText(self:L("SORT_RECENT"))
     lootLogFrame.btnSortQty.label:SetText(self:L("SORT_QTY"))
     lootLogFrame.historyBtn:SetText(self:L("BTN_HISTORY"))
+    if lootLogFrame.exportBtn then
+        lootLogFrame.exportBtn:SetText(self:L("BTN_EXPORT"))
+    end
 
     local activeSort = self.db.settings.lootLogSort or "value"
     StyleSortBtn(lootLogFrame.btnSortValue, activeSort == "value")
     StyleSortBtn(lootLogFrame.btnSortRecent, activeSort == "recent")
     StyleSortBtn(lootLogFrame.btnSortQty, activeSort == "qty")
+
+    local activeCat = self.db.settings.lootLogCategory or "all"
+    if lootLogFrame.catButtons then
+        for _, sp in ipairs(CATEGORY_SPECS) do
+            local btn = lootLogFrame.catButtons[sp.key]
+            if btn then
+                btn.label:SetText(self:L(sp.locale))
+                StyleSortBtn(btn, activeCat == sp.key)
+            end
+        end
+    end
 
     lootLogFrame.colItem:SetText(self:L("COL_ITEM"))
     lootLogFrame.colQty:SetText(self:L("COL_QTY"))
@@ -911,16 +1192,31 @@ function Hourly:RefreshLootLog()
         lootLogFrame.shareBtn:SetText(self:L("BTN_SHARE"))
     end
 
+    local log = self:GetSortedLootLog(activeSort, activeCat)
     local m = self:GetMetrics()
-    local footer = "|cff55ff55AH:|r " .. self:FormatMoney(m.ahLootGold, true) ..
-        " |cff666666|| |r|cffccccccV:|r " .. self:FormatMoney(m.vendorLootGold, true) ..
-        " |cff666666|| |r|cffffd100Coins:|r " .. self:FormatMoney(m.rawGold, true)
-    if self:IsRogue() or m.pickPocketAllTotal > 0 then
-        footer = footer .. " |cff666666|| |r|cfffff468PP:|r " .. self:FormatMoney(m.pickPocketAllTotal, true)
+    if activeCat == "all" then
+        local footer = "|cff55ff55AH:|r " .. self:FormatMoney(m.ahLootGold, true) ..
+            " |cff666666|| |r|cffccccccV:|r " .. self:FormatMoney(m.vendorLootGold, true) ..
+            " |cff666666|| |r|cffffd100Coins:|r " .. self:FormatMoney(m.rawGold, true)
+        if self:IsRogue() or m.pickPocketAllTotal > 0 then
+            footer = footer .. " |cff666666|| |r|cfffff468PP:|r " .. self:FormatMoney(m.pickPocketAllTotal, true)
+        end
+        lootLogFrame.footerText:SetText(footer)
+    else
+        local catItems, catVal = 0, 0
+        for _, e in ipairs(log) do
+            catItems = catItems + (e.count or 0)
+            catVal = catVal + (e.totalValue or 0)
+        end
+        local catName = activeCat
+        for _, sp in ipairs(CATEGORY_SPECS) do
+            if sp.key == activeCat then catName = self:L(sp.locale) break end
+        end
+        lootLogFrame.footerText:SetText(string.format(
+            "|cffffd100%s:|r %d items |cff666666|| |r%s",
+            catName, catItems, self:FormatMoney(catVal, true)
+        ))
     end
-    lootLogFrame.footerText:SetText(footer)
-
-    local log = self:GetSortedLootLog(activeSort)
     if #log == 0 then
         lootLogFrame.emptyText:Show()
     else
@@ -980,12 +1276,9 @@ function Hourly:RefreshLootLog()
             end)
             row:SetScript("OnMouseUp", function(selfRow, button)
                 if button == "RightButton" and selfRow.entryData then
-                    local e = selfRow.entryData
-                    if Hourly.db and Hourly.db.settings.pinnedItemID == e.itemID then
-                        Hourly:ClearPinnedItem(false)
-                    else
-                        Hourly:SetPinnedItem(e.itemID, e.name, e.icon, e.link, false)
-                    end
+                    ShowLootRowContextMenu(selfRow, selfRow.entryData)
+                elseif lootContextMenu and lootContextMenu:IsShown() then
+                    lootContextMenu:Hide()
                 end
             end)
 
@@ -1007,13 +1300,25 @@ function Hourly:RefreshLootLog()
         row.itemLink = entry.link
         row.icon:SetTexture(entry.icon or self.ICON_TEXTURE)
         local pinPrefix = isPinned and "|cff55ff99[PIN]|r " or ""
-        local ppPrefix = entry.fromPickPocket and "|cfffff468[PP]|r " or ""
-        row.name:SetText(pinPrefix .. ppPrefix .. (entry.link or entry.name))
+        local entryCat = entry.category or (entry.fromPickPocket and "pickpocket" or "loot")
+        local catPrefix = (activeCat == "all" and CATEGORY_BADGES[entryCat]) or ""
+        row.name:SetText(pinPrefix .. catPrefix .. (entry.link or entry.name))
         row.qty:SetText("x" .. tostring(entry.count))
 
-        local srcColor = (entry.source == "AH" or entry.source == "EXTERNAL") and "|cff55ff55" or "|cffaaaaaa"
-        local srcTag = entry.source == "AH" and self:L("SRC_AH")
-            or (entry.source == "EXTERNAL" and self:L("SRC_EXTERNAL") or self:L("SRC_VENDOR"))
+        local srcColor, srcTag
+        if entry.source == "EXCLUDED" then
+            srcColor = "|cffff6655"
+            srcTag = self:L("SRC_EXCLUDED")
+        elseif entry.source == "AH" then
+            srcColor = "|cff55ff55"
+            srcTag = self:L("SRC_AH")
+        elseif entry.source == "EXTERNAL" then
+            srcColor = "|cff55ff55"
+            srcTag = self:L("SRC_EXTERNAL")
+        else
+            srcColor = "|cffaaaaaa"
+            srcTag = self:L("SRC_VENDOR")
+        end
         row.src:SetText(srcColor .. srcTag .. "|r")
         row.total:SetText(self:FormatMoney(entry.totalValue, true))
         row:Show()

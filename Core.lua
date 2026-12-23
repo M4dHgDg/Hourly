@@ -3,7 +3,7 @@ local addonName, Hourly = ...
 _G.Hourly = Hourly
 
 Hourly.ADDON_NAME = addonName
-Hourly.VERSION = "1.1.0"
+Hourly.VERSION = "1.2.0"
 local SESSION_RESTORE_MAX_OFFLINE = 1800 -- 30 minutes
 local SESSION_QUICK_RELOAD_SEC = 15      -- <= 15s = quick /reload (keep running)
 local lastPeriodicSnapshotTime = 0
@@ -37,19 +37,20 @@ Hourly.DEFAULTS = {
         trackTips = true,
         showTipsOnBar = false,
         tipMaxGold = 50,
-        showBagWarning = true,
-        bagWarningThreshold = 3,
-        bagWarningSound = true,
 
         -- Pricing, Tooltip & Alerts
         subtractAHCut = true, -- Subtract 5% AH cut for realistic net G/h
         includeRawGold = true,
         deductExpenses = false,
+        staleAHToVendor = true, -- Fall back to Vendor if AH price is older than 7 days
+        boeGearVendor = false,  -- Optional: value BoE weapons/armor at Vendor price
         showItemTooltipPrices = true,
         autoScanAH = true,
         notifyAHScan = true,
         bigDropAlert = true,
         bigDropThresholdGold = 5,
+        bigDropTier2Gold = 25,
+        bigDropTier3Gold = 100,
         bigDropSound = true,
 
         -- Session, Auto-Pause & Goals
@@ -61,12 +62,15 @@ Hourly.DEFAULTS = {
         autoSaveOnReset = true,
         restoreSession = true,
         trackInstances = true,
+        showMapStats = true,
         goalType = "none", -- "none" | "gold" | "honor"
         goalAmount = 100,
         goalSound = true,
 
         -- UI & Appearance
         theme = "classic", -- "classic" | "dark" | "transparent"
+        steadyEarlyGph = true,
+        colorblindMoney = false,
         showBar = true,
         locked = false,
         showMinimap = true,
@@ -83,11 +87,13 @@ Hourly.DEFAULTS = {
         lootLogHeight = 325,
         lootLogPoint = { "CENTER", "UIParent", "CENTER", 0, 0 },
         lootLogSort = "value", -- "value" | "recent" | "qty"
+        lootLogCategory = "all", -- "all" | "loot" | "mining" | "herbalism" | "skinning" | "fishing" | "pickpocket" | "disenchant"
         historyWidth = 580,
         historyHeight = 450,
         historyPoint = { "CENTER", "UIParent", "CENTER", 0, 0 },
     },
     prices = {},
+    itemOverrides = {},
     ahMeta = {
         lastFullScan = 0,
         lastAnyUpdate = 0,
@@ -193,27 +199,32 @@ function Hourly:FormatMoney(copper, compact)
     local cop = copper % 100
 
     local sign = negative and "-" or ""
+    local useLetters = self.db and self.db.settings and self.db.settings.colorblindMoney
+    local gSym = useLetters and "|cffffd100g|r" or self.GOLD_ICON
+    local sSym = useLetters and "|cffc7c7cfs|r" or self.SILVER_ICON
+    local cSym = useLetters and "|cffeda55fc|r" or self.COPPER_ICON
+
     if gold >= 100 and compact then
-        return string.format("%s|cffffd100%s|r%s", sign, self:FormatCompactNumber(gold), self.GOLD_ICON)
+        return string.format("%s|cffffd100%s|r%s", sign, self:FormatCompactNumber(gold), gSym)
     elseif gold > 0 then
         if compact then
             if silver > 0 then
-                return string.format("%s|cffffd100%d|r%s |cffc7c7cf%d|r%s", sign, gold, self.GOLD_ICON, silver, self.SILVER_ICON)
+                return string.format("%s|cffffd100%d|r%s |cffc7c7cf%d|r%s", sign, gold, gSym, silver, sSym)
             else
-                return string.format("%s|cffffd100%d|r%s", sign, gold, self.GOLD_ICON)
+                return string.format("%s|cffffd100%d|r%s", sign, gold, gSym)
             end
         else
             return string.format("%s|cffffd100%d|r%s |cffc7c7cf%02d|r%s |cffeda55f%02d|r%s",
-                sign, gold, self.GOLD_ICON, silver, self.SILVER_ICON, cop, self.COPPER_ICON)
+                sign, gold, gSym, silver, sSym, cop, cSym)
         end
     elseif silver > 0 then
         if compact then
-            return string.format("%s|cffc7c7cf%d|r%s |cffeda55f%d|r%s", sign, silver, self.SILVER_ICON, cop, self.COPPER_ICON)
+            return string.format("%s|cffc7c7cf%d|r%s |cffeda55f%d|r%s", sign, silver, sSym, cop, cSym)
         else
-            return string.format("%s|cffc7c7cf%d|r%s |cffeda55f%02d|r%s", sign, silver, self.SILVER_ICON, cop, self.COPPER_ICON)
+            return string.format("%s|cffc7c7cf%d|r%s |cffeda55f%02d|r%s", sign, silver, sSym, cop, cSym)
         end
     else
-        return string.format("%s|cffeda55f%d|r%s", sign, cop, self.COPPER_ICON)
+        return string.format("%s|cffeda55f%d|r%s", sign, cop, cSym)
     end
 end
 
@@ -334,13 +345,13 @@ end
 function Hourly:IsPlayerFlying()
     if UnitOnTaxi then
         local ok, onTaxi = pcall(UnitOnTaxi, "player")
-        if ok and onTaxi and not self.IsSecret(onTaxi) then
+        if ok and (not self.IsSecret(onTaxi)) and onTaxi then
             return true
         end
     end
     if IsFlying then
         local ok, flying = pcall(IsFlying)
-        if ok and flying and not self.IsSecret(flying) then
+        if ok and (not self.IsSecret(flying)) and flying then
             return true
         end
     end
@@ -350,7 +361,7 @@ end
 function Hourly:IsPlayerAFK()
     if UnitIsAFK then
         local ok, afk = pcall(UnitIsAFK, "player")
-        if ok and afk and not self.IsSecret(afk) then
+        if ok and (not self.IsSecret(afk)) and afk then
             return true
         end
     end
@@ -365,10 +376,49 @@ function Hourly:IsRogue()
     return false
 end
 
+local cachedCharKey = nil
 function Hourly:GetCharKey()
-    local name = (UnitName and UnitName("player")) or "Player"
-    local realm = (GetRealmName and GetRealmName()) or "Realm"
-    return name .. "-" .. realm
+    if cachedCharKey then return cachedCharKey end
+    local name = UnitName and UnitName("player")
+    local realm = GetRealmName and GetRealmName()
+    if name and name ~= "" and name ~= "Unknown" and name ~= UNKNOWNOBJECT and realm and realm ~= "" then
+        cachedCharKey = name .. "-" .. realm
+        return cachedCharKey
+    end
+    return (name or "Player") .. "-" .. (realm or "Realm")
+end
+
+-- Normalized Zone name: uses Instance Name inside dungeons/raids and avoids cave/building micro-map fragmentation
+function Hourly:GetNormalizedZone()
+    if IsInInstance then
+        local okI, inInst, instType = pcall(IsInInstance)
+        if okI and (not self.IsSecret(inInst)) and inInst and (instType == "party" or instType == "raid") then
+            if GetInstanceInfo then
+                local okN, instName = pcall(GetInstanceInfo)
+                if okN and (not self.IsSecret(instName)) and instName and instName ~= "" then
+                    return instName
+                end
+            end
+        end
+    end
+    if C_Map and C_Map.GetBestMapForUnit and C_Map.GetMapInfo then
+        local okM, mapID = pcall(C_Map.GetBestMapForUnit, "player")
+        if okM and (not self.IsSecret(mapID)) and mapID then
+            local okInfo, info = pcall(C_Map.GetMapInfo, mapID)
+            local microType = Enum and Enum.UIMapType and Enum.UIMapType.Micro
+            local hops = 0
+            while okInfo and info and microType and info.mapType == microType and info.parentMapID and info.parentMapID > 0 and hops < 4 do
+                hops = hops + 1
+                okInfo, info = pcall(C_Map.GetMapInfo, info.parentMapID)
+            end
+            if okInfo and info and info.name and info.name ~= "" then
+                return info.name
+            end
+        end
+    end
+    local zone = (GetRealZoneText and GetRealZoneText()) or (GetZoneText and GetZoneText()) or "Unknown"
+    if self.IsSecret(zone) or not zone or zone == "" then return "Unknown" end
+    return zone
 end
 
 function Hourly:GetAllTimePickPocket()
@@ -634,6 +684,8 @@ function Hourly:ResetSession(silent, skipAutoSave)
     s.kills = 0
     s.xpKills = 0
     s.killXP = 0
+    s.baseXPKills = 0
+    s.baseKillXP = 0
     s.xpGained = 0
     s.honorGained = 0
     s.repGained = 0
@@ -748,15 +800,18 @@ function Hourly:AddExpense(copper)
     end
 end
 
-function Hourly:AddKill(xpAmount, mobName)
+function Hourly:AddKill(xpAmount, mobName, baseXP, isSolo)
     if not self:EnsureSessionStarted() then return end
     self.session.kills = (self.session.kills or 0) + 1
     if xpAmount and xpAmount > 0 then
         self.session.xpKills = (self.session.xpKills or 0) + 1
         self.session.killXP = (self.session.killXP or 0) + xpAmount
+        local bXP = (baseXP and baseXP > 0) and baseXP or xpAmount
+        self.session.baseXPKills = (self.session.baseXPKills or 0) + 1
+        self.session.baseKillXP = (self.session.baseKillXP or 0) + bXP
     end
     self:AddRecordKill()
-    if mobName and mobName ~= "" then
+    if isSolo ~= false and mobName and mobName ~= "" then
         self:RecordMobKill(mobName)
     end
     if self.UpdateDisplay then
@@ -764,11 +819,14 @@ function Hourly:AddKill(xpAmount, mobName)
     end
 end
 
--- Aggregated Loot Log: merges identical items (same itemID) into one row
-function Hourly:AddLootedItem(itemID, link, count, unitPrice, source, itemName, itemIcon, itemQuality, fromPickPocket)
+-- Aggregated Loot Log: merges identical items (same itemID + category) into one row
+function Hourly:AddLootedItem(itemID, link, count, unitPrice, source, itemName, itemIcon, itemQuality, fromPickPocket, category)
     count = (count and count > 0) and count or 1
     unitPrice = math.max(0, math.floor(unitPrice or 0))
     local totalValue = unitPrice * count
+    if not category or category == "" then
+        category = fromPickPocket and "pickpocket" or "loot"
+    end
     if fromPickPocket then
         local allPP = self:GetAllTimePickPocket()
         allPP.loot = (allPP.loot or 0) + totalValue
@@ -796,7 +854,8 @@ function Hourly:AddLootedItem(itemID, link, count, unitPrice, source, itemName, 
     local nowTs = time()
     local existing = nil
     for _, entry in ipairs(self.session.lootLog) do
-        if entry.itemID == itemID then
+        local entryCat = entry.category or (entry.fromPickPocket and "pickpocket" or "loot")
+        if entry.itemID == itemID and entryCat == category then
             existing = entry
             break
         end
@@ -808,6 +867,7 @@ function Hourly:AddLootedItem(itemID, link, count, unitPrice, source, itemName, 
         existing.totalValue = existing.totalValue + totalValue
         existing.unitPrice = math.floor(existing.totalValue / math.max(1, existing.count))
         existing.timestamp = nowTs
+        existing.category = category
         if isAHBucket then
             existing.source = source
         end
@@ -831,6 +891,7 @@ function Hourly:AddLootedItem(itemID, link, count, unitPrice, source, itemName, 
             source = source or "VENDOR",
             totalValue = totalValue,
             fromPickPocket = fromPickPocket and true or false,
+            category = category,
         }
         table.insert(self.session.lootLog, 1, resultEntry)
         if #self.session.lootLog > 250 then
@@ -844,12 +905,22 @@ function Hourly:AddLootedItem(itemID, link, count, unitPrice, source, itemName, 
         self:CheckBestDropRecord(itemID, itemName, link, itemIcon, unitPrice, count)
     end
 
-    -- Trigger Big Drop alert if value meets threshold
+    -- Trigger 3-Tier Big Drop alert if value meets threshold (Nice / Great / Huge)
     local cfg = self.db and self.db.settings
     if cfg and cfg.bigDropAlert then
-        local thresholdCopper = math.max(1, tonumber(cfg.bigDropThresholdGold) or 5) * 10000
-        if totalValue >= thresholdCopper and self.ShowBigDropAlert then
-            self:ShowBigDropAlert(link or itemName, itemIcon, totalValue, source, count)
+        local t1 = math.max(1, tonumber(cfg.bigDropThresholdGold) or 5) * 10000
+        local t2 = math.max(t1 / 10000, tonumber(cfg.bigDropTier2Gold) or 25) * 10000
+        local t3 = math.max(t2 / 10000, tonumber(cfg.bigDropTier3Gold) or 100) * 10000
+        local tier = nil
+        if totalValue >= t3 then
+            tier = 3
+        elseif totalValue >= t2 then
+            tier = 2
+        elseif totalValue >= t1 then
+            tier = 1
+        end
+        if tier and self.ShowBigDropAlert then
+            self:ShowBigDropAlert(link or itemName, itemIcon, totalValue, source, count, tier)
         end
     end
 
@@ -864,12 +935,16 @@ function Hourly:AddLootedItem(itemID, link, count, unitPrice, source, itemName, 
     return resultEntry
 end
 
--- Returns a sorted copy of session.lootLog by "value" | "recent" | "qty"
-function Hourly:GetSortedLootLog(sortMode)
+-- Returns a sorted copy of session.lootLog by "value" | "recent" | "qty", optionally filtered by category
+function Hourly:GetSortedLootLog(sortMode, categoryFilter)
     local mode = sortMode or (self.db and self.db.settings and self.db.settings.lootLogSort) or "value"
+    local catFilter = categoryFilter or "all"
     local list = {}
-    for i, entry in ipairs(self.session.lootLog) do
-        list[i] = entry
+    for _, entry in ipairs(self.session.lootLog) do
+        local entryCat = entry.category or (entry.fromPickPocket and "pickpocket" or "loot")
+        if catFilter == "all" or entryCat == catFilter then
+            table.insert(list, entry)
+        end
     end
 
     if mode == "recent" then
@@ -1013,6 +1088,157 @@ function Hourly:DeductDeletedItem(itemID, count)
 end
 
 -- ============================================================================
+-- Per-Item Price Overrides (Vendor-Only / Excluded) & Surgical Loot Removal
+-- ============================================================================
+
+function Hourly:GetItemOverride(itemID)
+    if not self.db or not self.db.itemOverrides or not itemID then return nil end
+    return self.db.itemOverrides[itemID]
+end
+
+function Hourly:GetItemOverridesCount()
+    if not self.db or not self.db.itemOverrides then return 0 end
+    local n = 0
+    for _ in pairs(self.db.itemOverrides) do n = n + 1 end
+    return n
+end
+
+-- Live-recalculates all active session lootLog entries & totals using current pricing/override rules
+function Hourly:RecalculateSessionLoot()
+    if not self.session or not self.session.lootLog then return end
+    local ahGold, vendGold = 0, 0
+    local ahCount, vendCount = 0, 0
+    local ppLoot = 0
+
+    for _, entry in ipairs(self.session.lootLog) do
+        local name, link, quality, _, _, _, _, _, _, _, sellPrice, _, _, bindType = self.GetItemInfoCompat(entry.link or entry.itemID)
+        if not name then
+            name, link, quality, _, _, _, _, _, _, _, sellPrice, _, _, bindType = self.GetItemInfoCompat(entry.itemID)
+        end
+        local unitPrice, source = self:GetItemPrice(entry.itemID, sellPrice or 0, quality or entry.quality, name or entry.name, bindType, link or entry.link)
+        local cnt = entry.count or 1
+        entry.unitPrice = unitPrice or 0
+        entry.source = source or "VENDOR"
+        entry.totalValue = entry.unitPrice * cnt
+
+        local isAH = (entry.source == "AH" or entry.source == "EXTERNAL")
+        if isAH then
+            ahGold = ahGold + entry.totalValue
+            ahCount = ahCount + cnt
+        else
+            vendGold = vendGold + entry.totalValue
+            vendCount = vendCount + cnt
+        end
+        if entry.fromPickPocket then
+            ppLoot = ppLoot + entry.totalValue
+        end
+    end
+
+    self.session.ahLootGold = ahGold
+    self.session.vendorLootGold = vendGold
+    self.session.ahItemsCount = ahCount
+    self.session.vendorItemsCount = vendCount
+    self.session.pickPocketLoot = ppLoot
+
+    if self.UpdateDisplay then self:UpdateDisplay() end
+    if self.RefreshLootLog then self:RefreshLootLog() end
+    if self.RefreshSettingsUI then self:RefreshSettingsUI() end
+end
+
+function Hourly:SetItemOverride(itemID, mode, displayLabel)
+    if not self.db or not itemID or itemID <= 0 then return end
+    self.db.itemOverrides = self.db.itemOverrides or {}
+    local label = displayLabel or ("Item #" .. tostring(itemID))
+
+    if mode == "vendor" or mode == "exclude" then
+        self.db.itemOverrides[itemID] = mode
+        local modeText = (mode == "exclude") and "Excluded (0g)" or "Vendor-Only"
+        self:Print(string.format(self:L("MSG_OVERRIDE_SET"), label, modeText))
+    else
+        self.db.itemOverrides[itemID] = nil
+        self:Print(string.format(self:L("MSG_OVERRIDE_CLEARED"), label))
+    end
+    self:RecalculateSessionLoot()
+end
+
+function Hourly:ClearAllItemOverrides()
+    if not self.db then return end
+    self.db.itemOverrides = {}
+    self:Print(self:L("MSG_OVERRIDES_CLEARED"))
+    self:RecalculateSessionLoot()
+end
+
+function Hourly:RemoveLootLogEntry(itemID, category)
+    if not self.session or not self.session.lootLog or not itemID then return false end
+    for idx, entry in ipairs(self.session.lootLog) do
+        local entryCat = entry.category or (entry.fromPickPocket and "pickpocket" or "loot")
+        if entry.itemID == itemID and (not category or entryCat == category) then
+            local val = entry.totalValue or 0
+            local cnt = entry.count or 1
+            local isAH = (entry.source == "AH" or entry.source == "EXTERNAL")
+            if isAH then
+                self.session.ahLootGold = math.max(0, self.session.ahLootGold - val)
+                self.session.ahItemsCount = math.max(0, self.session.ahItemsCount - cnt)
+            else
+                self.session.vendorLootGold = math.max(0, self.session.vendorLootGold - val)
+                self.session.vendorItemsCount = math.max(0, self.session.vendorItemsCount - cnt)
+            end
+            if entry.fromPickPocket then
+                self.session.pickPocketLoot = math.max(0, self.session.pickPocketLoot - val)
+            end
+            self.session.itemsLooted = math.max(0, self.session.itemsLooted - cnt)
+            local label = entry.link or entry.name or ("Item #" .. tostring(itemID))
+            table.remove(self.session.lootLog, idx)
+
+            self:Print(string.format(self:L("MSG_ENTRY_REMOVED"), label))
+            if self.UpdateDisplay then self:UpdateDisplay() end
+            if self.RefreshLootLog then self:RefreshLootLog() end
+            return true
+        end
+    end
+    return false
+end
+
+-- ============================================================================
+-- Spreadsheet TSV Export Builders (Excel / Google Sheets)
+-- ============================================================================
+
+function Hourly:BuildSessionTSV()
+    local lines = {
+        "ItemID\tItem\tCategory\tQty\tSource\tUnitCopper\tTotalCopper\tTotalGold",
+    }
+    for _, e in ipairs(self:GetSortedLootLog("value", "all")) do
+        local cleanName = tostring(e.name or ""):gsub("[\t\r\n]", " ")
+        local cat = e.category or (e.fromPickPocket and "pickpocket" or "loot")
+        local tot = math.floor(e.totalValue or 0)
+        table.insert(lines, string.format(
+            "%d\t%s\t%s\t%d\t%s\t%d\t%d\t%.2f",
+            e.itemID or 0, cleanName, cat, e.count or 1, e.source or "VENDOR",
+            math.floor(e.unitPrice or 0), tot, tot / 10000
+        ))
+    end
+    return table.concat(lines, "\n")
+end
+
+function Hourly:BuildHistoryTSV()
+    local lines = {
+        "Date\tZone\tElapsedSec\tTotalGold\tGoldPerHour\tXPPerHour\tHonorPerHour\tRepPerHour\tTopDrop",
+    }
+    for _, r in ipairs((self.db and self.db.history) or {}) do
+        local z = tostring(r.zone or "Unknown"):gsub("[\t\r\n]", " ")
+        local top = (r.topDrops and r.topDrops[1] and r.topDrops[1].name) or ""
+        top = tostring(top):gsub("[\t\r\n]", " ")
+        table.insert(lines, string.format(
+            "%s\t%s\t%d\t%.2f\t%.2f\t%d\t%d\t%d\t%s",
+            r.dateStr or "", z, r.elapsed or 0,
+            (r.totalGold or 0) / 10000, (r.gph or 0) / 10000,
+            r.xph or 0, r.hph or 0, r.rph or 0, top
+        ))
+    end
+    return table.concat(lines, "\n")
+end
+
+-- ============================================================================
 -- Pinned Target Item Watch + Mob Drop Rate Stats
 -- ============================================================================
 
@@ -1118,12 +1344,11 @@ function Hourly:GetPinnedItemMetrics()
 
     for _, e in ipairs(self.session.lootLog or {}) do
         if e.itemID == itemID then
-            count = e.count or 0
-            totalValue = e.totalValue or 0
+            count = count + (e.count or 0)
+            totalValue = totalValue + (e.totalValue or 0)
             if e.name then name = e.name end
             if e.icon then icon = e.icon end
             if e.link then link = e.link end
-            break
         end
     end
 
@@ -1149,7 +1374,7 @@ function Hourly:GetPinnedItemMetrics()
 end
 
 function Hourly:RecordMobKill(mobName)
-    if not self.db or not mobName or mobName == "" or self.IsSecret(mobName) then return end
+    if not self.db or self.IsSecret(mobName) or not mobName or mobName == "" then return end
     self.db.mobStats = self.db.mobStats or {}
     local entry = self.db.mobStats[mobName]
     if not entry then
@@ -1175,7 +1400,7 @@ function Hourly:RecordMobKill(mobName)
 end
 
 function Hourly:RecordMobDrop(mobName, itemID, count)
-    if not self.db or not mobName or mobName == "" or not itemID or self.IsSecret(mobName) then return end
+    if not self.db or self.IsSecret(mobName) or self.IsSecret(itemID) or not mobName or mobName == "" or not itemID then return end
     count = (count and count > 0) and count or 1
     self.db.mobStats = self.db.mobStats or {}
     local entry = self.db.mobStats[mobName]
@@ -1433,33 +1658,6 @@ function Hourly:ResetRecords()
     if self.RefreshSettingsUI then self:RefreshSettingsUI() end
 end
 
--- ============================================================================
--- Free Bag Space Helper (Normal Bags Only — Ignores Quivers / Soul Bags)
--- ============================================================================
-
-function Hourly:GetFreeBagSlots()
-    local totalFree = 0
-    local numBags = NUM_BAG_SLOTS or 4
-    local hasAPI = false
-    for bag = 0, numBags do
-        local free, bagType
-        if C_Container and C_Container.GetContainerNumFreeSlots then
-            hasAPI = true
-            local ok, f, bt = pcall(C_Container.GetContainerNumFreeSlots, bag)
-            if ok then free, bagType = f, bt end
-        elseif GetContainerNumFreeSlots then
-            hasAPI = true
-            local ok, f, bt = pcall(GetContainerNumFreeSlots, bag)
-            if ok then free, bagType = f, bt end
-        end
-        if free and (bag == 0 or bagType == nil or bagType == 0) then
-            totalFree = totalFree + free
-        end
-    end
-    if not hasAPI then return nil end
-    return totalFree
-end
-
 function Hourly:AddXP(amount)
     if not amount or amount <= 0 then return end
     if not self:EnsureSessionStarted() then return end
@@ -1650,10 +1848,32 @@ function Hourly:GetMetrics()
     local pickPocketAllTotal = pickPocketAllCoins + pickPocketAllLoot
     local allTips = self:GetAllTimeTips()
 
+    -- Vendor Floor: guaranteed minimum value if every looted item were vendored
+    local itemVendorFloor = 0
+    for _, entry in ipairs(s.lootLog or {}) do
+        if entry.source ~= "EXCLUDED" then
+            local sellPrice = select(11, self.GetItemInfoCompat(entry.itemID))
+            if not sellPrice or sellPrice <= 0 then
+                local rec = self.db.prices and self.db.prices[entry.itemID]
+                sellPrice = rec and rec.vendor or 0
+            end
+            itemVendorFloor = itemVendorFloor + math.floor(sellPrice or 0) * (entry.count or 1)
+        end
+    end
+    local grossFloor = itemVendorFloor + (includeRaw and s.rawGold or 0)
+    local vendorFloor = self.db.settings.deductExpenses and (grossFloor - expenses) or grossFloor
+
     local denomSec = elapsed > 0 and math.max(elapsed, 1) or 0
     local gph, xpm, xph, hph, rph, kph = 0, 0, 0, 0, 0, 0
+    local displayGph, isSteadyGph = 0, false
     if denomSec > 0 then
         gph = (totalGold / denomSec) * 3600
+        if self.db.settings.steadyEarlyGph and denomSec < 600 then
+            displayGph = (totalGold / 600) * 3600
+            isSteadyGph = true
+        else
+            displayGph = gph
+        end
         xpm = (s.xpGained / denomSec) * 60
         xph = (s.xpGained / denomSec) * 3600
         hph = (s.honorGained / denomSec) * 3600
@@ -1676,10 +1896,23 @@ function Hourly:GetMetrics()
                 ttlSeconds = remXP / xpPerSec
             end
         end
-        if (s.xpKills or 0) > 0 and (s.killXP or 0) > 0 then
-            local avgKillXP = s.killXP / s.xpKills
-            if avgKillXP > 0 then
-                killsToLevel = math.ceil(remXP / avgKillXP)
+        -- Rested-aware Kills to Level using GetXPExhaustion() & per-mob base XP
+        local avgBaseXP = nil
+        if (s.baseXPKills or 0) > 0 and (s.baseKillXP or 0) > 0 then
+            avgBaseXP = s.baseKillXP / s.baseXPKills
+        elseif (s.xpKills or 0) > 0 and (s.killXP or 0) > 0 then
+            avgBaseXP = s.killXP / s.xpKills
+        end
+        if avgBaseXP and avgBaseXP > 0 then
+            local rested = (GetXPExhaustion and GetXPExhaustion()) or 0
+            if rested and rested > 0 then
+                local restedPortion = math.min(remXP, rested)
+                local normalPortion = math.max(0, remXP - restedPortion)
+                local killsRested = restedPortion / (avgBaseXP * 2)
+                local killsNormal = normalPortion / avgBaseXP
+                killsToLevel = math.ceil(killsRested + killsNormal)
+            else
+                killsToLevel = math.ceil(remXP / avgBaseXP)
             end
         end
     end
@@ -1719,6 +1952,7 @@ function Hourly:GetMetrics()
         vendorTotal = vendorTotal,
         totalGold = totalGold,
         grossGold = grossGold,
+        vendorFloor = vendorFloor,
         expenses = expenses,
         rawGold = s.rawGold,
         ahLootGold = s.ahLootGold,
@@ -1739,6 +1973,8 @@ function Hourly:GetMetrics()
         vendorItemsCount = s.vendorItemsCount,
         itemsLooted = s.itemsLooted,
         gph = gph,
+        displayGph = displayGph,
+        isSteadyGph = isSteadyGph,
         xpGained = s.xpGained,
         xpm = xpm,
         xph = xph,
@@ -1777,8 +2013,7 @@ function Hourly:SaveCurrentRun(customLabel, silent)
         return nil
     end
 
-    local zone = (GetRealZoneText and GetRealZoneText()) or (GetZoneText and GetZoneText()) or "Unknown"
-    if zone == "" then zone = "Unknown" end
+    local zone = self:GetNormalizedZone()
     local subzone = (GetSubZoneText and GetSubZoneText()) or ""
     if customLabel and customLabel ~= "" then
         zone = customLabel
@@ -1800,16 +2035,22 @@ function Hourly:SaveCurrentRun(customLabel, silent)
 
     -- Compact per-item counts (top 40) so History "By Item" can rank zones for any farmed ore/fish/herb/drop
     local itemCounts = {}
-    for i = 1, math.min(#sortedLoot, 40) do
-        local e = sortedLoot[i]
+    local itemCountKeys = 0
+    for _, e in ipairs(sortedLoot) do
         if e.itemID and (e.count or 0) > 0 then
-            itemCounts[e.itemID] = {
-                count = e.count,
-                name = e.name,
-                icon = e.icon,
-                link = e.link,
-                value = e.totalValue or 0,
-            }
+            if itemCounts[e.itemID] then
+                itemCounts[e.itemID].count = itemCounts[e.itemID].count + e.count
+                itemCounts[e.itemID].value = itemCounts[e.itemID].value + (e.totalValue or 0)
+            elseif itemCountKeys < 40 then
+                itemCountKeys = itemCountKeys + 1
+                itemCounts[e.itemID] = {
+                    count = e.count,
+                    name = e.name,
+                    icon = e.icon,
+                    link = e.link,
+                    value = e.totalValue or 0,
+                }
+            end
         end
     end
 
@@ -1876,6 +2117,7 @@ local function CopyLootLog(log)
             source = e.source,
             totalValue = e.totalValue,
             fromPickPocket = e.fromPickPocket,
+            category = e.category,
         }
     end
     return out
@@ -1911,8 +2153,7 @@ function Hourly:SaveActiveSessionSnapshot()
         return
     end
 
-    local zone = (GetRealZoneText and GetRealZoneText()) or (GetZoneText and GetZoneText()) or "Unknown"
-    if zone == "" then zone = "Unknown" end
+    local zone = self:GetNormalizedZone()
     local subzone = (GetSubZoneText and GetSubZoneText()) or ""
 
     local m = self:GetMetrics()
@@ -2571,6 +2812,7 @@ initFrame:SetScript("OnEvent", function(self, event, arg1)
         if Hourly.InitPricing then Hourly:InitPricing() end
         if Hourly.InitTracking then Hourly:InitTracking() end
         if Hourly.InitDisplay then Hourly:InitDisplay() end
+        if Hourly.InitMapStats then Hourly:InitMapStats() end
         if Hourly.InitMinimap then Hourly:InitMinimap() end
         if Hourly.InitSettings then Hourly:InitSettings() end
 

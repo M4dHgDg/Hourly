@@ -1,0 +1,11 @@
+<Bindings>
+    <Binding name="HOURLY_PAUSE" header="HOURLY" category="ADDONS">
+        if Hourly and Hourly.TogglePause then Hourly:TogglePause(false) end
+    </Binding>
+    <Binding name="HOURLY_RESET" category="ADDONS">
+        if Hourly and Hourly.ResetSession then Hourly:ResetSession(false) end
+    </Binding>
+    <Binding name="HOURLY_TOGGLE" category="ADDONS">
+        if Hourly and Hourly.HandleSlashCommand then Hourly:HandleSlashCommand("toggle") end
+    </Binding>
+</Bindings>

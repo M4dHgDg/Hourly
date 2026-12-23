@@ -160,7 +160,7 @@ local function BuildSettingsFrame()
     if settingsFrame then return settingsFrame end
 
     local f = CreateFrame("Frame", "HourlySettingsFrame", UIParent, "BackdropTemplate")
-    f:SetSize(486, 520)
+    f:SetSize(486, 560)
     f:SetPoint("CENTER", UIParent, "CENTER", 0, 10)
     f:SetFrameStrata("DIALOG")
     f:SetMovable(true)
@@ -236,33 +236,33 @@ local function BuildSettingsFrame()
     local y = -8
     widgets.secMetrics = CreateSectionHeader(pDisp, 16, y)
 
-    y = y - 22
+    y = y - 20
     widgets.cbGPH = CreateCheckbox(pDisp, 16, y, "showGoldPerHour")
     widgets.cbHPH = CreateCheckbox(pDisp, 248, y, "showHonorPerHour")
 
-    y = y - 22
+    y = y - 20
     widgets.cbXPM = CreateCheckbox(pDisp, 16, y, "showXPPerMin")
     widgets.cbXPH = CreateCheckbox(pDisp, 248, y, "showXPPerHour")
 
-    y = y - 22
+    y = y - 20
     widgets.cbTTL = CreateCheckbox(pDisp, 16, y, "showXPTTL")
 
-    y = y - 22
+    y = y - 20
     widgets.cbKillsLvl = CreateCheckbox(pDisp, 16, y, "showKillsToLevel")
 
-    y = y - 22
+    y = y - 20
     widgets.cbRPH = CreateCheckbox(pDisp, 16, y, "showRepPerHour")
 
-    y = y - 22
+    y = y - 20
     widgets.cbInstBar = CreateCheckbox(pDisp, 16, y, "showInstanceLockout")
 
-    y = y - 22
+    y = y - 20
     widgets.cbGoalBar = CreateCheckbox(pDisp, 16, y, "showGoalOnBar")
 
-    y = y - 30
+    y = y - 28
     widgets.secAppear = CreateSectionHeader(pDisp, 16, y)
 
-    y = y - 24
+    y = y - 22
     widgets.lblTheme = pDisp:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     widgets.lblTheme:SetPoint("TOPLEFT", pDisp, "TOPLEFT", 18, y - 3)
 
@@ -287,14 +287,23 @@ local function BuildSettingsFrame()
     end)
     widgets.btnThemeTransparent:SetPoint("LEFT", widgets.btnThemeDark, "RIGHT", 6, 0)
 
-    y = y - 26
+    y = y - 24
     widgets.cbShowBar = CreateCheckbox(pDisp, 16, y, "showBar")
     widgets.cbLockBar = CreateCheckbox(pDisp, 248, y, "locked")
 
-    y = y - 22
+    y = y - 20
     widgets.cbShowMM = CreateCheckbox(pDisp, 16, y, "showMinimap")
 
-    y = y - 28
+    y = y - 20
+    widgets.cbSteadyGph = CreateCheckbox(pDisp, 16, y, "steadyEarlyGph")
+
+    y = y - 20
+    widgets.cbColorblind = CreateCheckbox(pDisp, 16, y, "colorblindMoney", function()
+        if Hourly.RefreshLootLog then Hourly:RefreshLootLog() end
+        if Hourly.RefreshHistoryUI then Hourly:RefreshHistoryUI() end
+    end)
+
+    y = y - 26
     widgets.sliderScale = CreateModernSlider(pDisp, 20, y, 208, 0.75, 1.50, 0.05, function(val)
         Hourly.db.settings.scale = val
         if Hourly.ApplyBarSettings then Hourly:ApplyBarSettings() end
@@ -307,7 +316,7 @@ local function BuildSettingsFrame()
         widgets.sliderAlpha.valText:SetText(string.format("%d%%", math.floor(val * 100 + 0.5)))
     end)
 
-    y = y - 38
+    y = y - 36
     widgets.sliderLootScale = CreateModernSlider(pDisp, 20, y, 208, 0.75, 1.50, 0.05, function(val)
         Hourly.db.settings.lootLogScale = val
         if Hourly.ApplyLootLogSettings then Hourly:ApplyLootLogSettings() end
@@ -327,64 +336,109 @@ local function BuildSettingsFrame()
     widgets.lblPricingRule:SetWidth(450)
     widgets.lblPricingRule:SetJustifyH("LEFT")
 
-    y = y - 30
-    widgets.cbAHCut = CreateCheckbox(pPrice, 16, y, "subtractAHCut")
+    y = y - 26
+    widgets.cbAHCut = CreateCheckbox(pPrice, 16, y, "subtractAHCut", function() Hourly:RecalculateSessionLoot() end)
 
-    y = y - 22
+    y = y - 20
     widgets.cbRawGold = CreateCheckbox(pPrice, 16, y, "includeRawGold")
 
-    y = y - 22
+    y = y - 20
     widgets.cbDeductExp = CreateCheckbox(pPrice, 16, y, "deductExpenses")
 
-    y = y - 22
+    y = y - 20
+    widgets.cbStaleAH = CreateCheckbox(pPrice, 16, y, "staleAHToVendor", function() Hourly:RecalculateSessionLoot() end)
+
+    y = y - 20
+    widgets.cbBoeGear = CreateCheckbox(pPrice, 16, y, "boeGearVendor", function() Hourly:RecalculateSessionLoot() end)
+
+    y = y - 20
     widgets.cbTooltipPrices = CreateCheckbox(pPrice, 16, y, "showItemTooltipPrices")
 
-    y = y - 22
+    y = y - 20
     widgets.cbAutoScan = CreateCheckbox(pPrice, 16, y, "autoScanAH")
 
-    y = y - 22
+    y = y - 20
     widgets.cbNotifyAH = CreateCheckbox(pPrice, 16, y, "notifyAHScan")
 
-    y = y - 26
+    y = y - 24
     widgets.ahStatusText = pPrice:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     widgets.ahStatusText:SetPoint("TOPLEFT", pPrice, "TOPLEFT", 20, y)
 
-    y = y - 28
+    y = y - 18
+    widgets.overridesText = pPrice:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    widgets.overridesText:SetPoint("TOPLEFT", pPrice, "TOPLEFT", 20, y)
+
+    widgets.btnClearOverrides = CreateFrame("Button", nil, pPrice, "UIPanelButtonTemplate")
+    widgets.btnClearOverrides:SetSize(108, 18)
+    widgets.btnClearOverrides:SetPoint("TOPRIGHT", pPrice, "TOPRIGHT", -16, y + 3)
+    widgets.btnClearOverrides:SetScript("OnClick", function()
+        Hourly:ClearAllItemOverrides()
+    end)
+
+    y = y - 26
     widgets.secAlerts = CreateSectionHeader(pPrice, 16, y)
 
-    y = y - 24
+    y = y - 22
     widgets.cbBigDrop = CreateCheckbox(pPrice, 16, y, "bigDropAlert")
 
-    local bigDropBox = CreateNumericBox(pPrice, "HourlyBigDropGoldBox", 46, 5)
-    bigDropBox:SetPoint("TOPLEFT", pPrice, "TOPLEFT", 312, y - 2)
-    local function CommitBigDropGold(selfBox)
-        local n = tonumber(selfBox:GetText())
-        if not n or n < 1 then n = 1 end
-        if n > 99999 then n = 99999 end
-        n = math.floor(n)
-        Hourly.db.settings.bigDropThresholdGold = n
-        selfBox:SetText(tostring(n))
-        selfBox:ClearFocus()
+    y = y - 24
+    local function MakeTierBox(name, settingKey, defVal)
+        local b = CreateNumericBox(pPrice, name, 42, 5)
+        local function Commit(selfBox)
+            local n = tonumber(selfBox:GetText())
+            if not n or n < 1 then n = 1 end
+            if n > 99999 then n = 99999 end
+            n = math.floor(n)
+            Hourly.db.settings[settingKey] = n
+            selfBox:SetText(tostring(n))
+            selfBox:ClearFocus()
+        end
+        b:SetScript("OnEnterPressed", Commit)
+        b:SetScript("OnEditFocusLost", Commit)
+        b:SetScript("OnEscapePressed", function(selfBox)
+            selfBox:SetText(tostring(Hourly.db.settings[settingKey] or defVal))
+            selfBox:ClearFocus()
+        end)
+        return b
     end
-    bigDropBox:SetScript("OnEnterPressed", CommitBigDropGold)
-    bigDropBox:SetScript("OnEditFocusLost", CommitBigDropGold)
-    bigDropBox:SetScript("OnEscapePressed", function(selfBox)
-        selfBox:SetText(tostring(Hourly.db.settings.bigDropThresholdGold or 5))
-        selfBox:ClearFocus()
-    end)
-    widgets.bigDropEditBox = bigDropBox
+
+    widgets.lblTier1 = pPrice:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    widgets.lblTier1:SetPoint("TOPLEFT", pPrice, "TOPLEFT", 24, y - 3)
+    widgets.lblTier1:SetText("|cffffd100Nice:|r")
+    widgets.bigDropEditBox = MakeTierBox("HourlyBigDropGoldBox", "bigDropThresholdGold", 5)
+    widgets.bigDropEditBox:SetPoint("LEFT", widgets.lblTier1, "RIGHT", 4, 0)
+
+    widgets.lblTier2 = pPrice:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    widgets.lblTier2:SetPoint("LEFT", widgets.bigDropEditBox, "RIGHT", 10, 0)
+    widgets.lblTier2:SetText("|cffa335eeGreat:|r")
+    widgets.bigDropTier2Box = MakeTierBox("HourlyBigDropTier2Box", "bigDropTier2Gold", 25)
+    widgets.bigDropTier2Box:SetPoint("LEFT", widgets.lblTier2, "RIGHT", 4, 0)
+
+    widgets.lblTier3 = pPrice:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    widgets.lblTier3:SetPoint("LEFT", widgets.bigDropTier2Box, "RIGHT", 10, 0)
+    widgets.lblTier3:SetText("|cffff8000Huge:|r")
+    widgets.bigDropTier3Box = MakeTierBox("HourlyBigDropTier3Box", "bigDropTier3Gold", 100)
+    widgets.bigDropTier3Box:SetPoint("LEFT", widgets.lblTier3, "RIGHT", 4, 0)
 
     widgets.lblBigDropSuffix = pPrice:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    widgets.lblBigDropSuffix:SetPoint("LEFT", bigDropBox, "RIGHT", 5, 0)
+    widgets.lblBigDropSuffix:SetPoint("LEFT", widgets.bigDropTier3Box, "RIGHT", 4, 0)
     widgets.lblBigDropSuffix:SetText("|cffffd100g|r")
 
+    local testTierCycle = 0
     widgets.btnTestAlert = CreateFrame("Button", nil, pPrice, "UIPanelButtonTemplate")
-    widgets.btnTestAlert:SetSize(64, 20)
-    widgets.btnTestAlert:SetPoint("LEFT", widgets.lblBigDropSuffix, "RIGHT", 12, 0)
+    widgets.btnTestAlert:SetSize(56, 20)
+    widgets.btnTestAlert:SetPoint("LEFT", widgets.lblBigDropSuffix, "RIGHT", 10, 0)
     widgets.btnTestAlert:SetScript("OnClick", function()
         if Hourly.ShowBigDropAlert then
-            local g = math.max(1, tonumber(Hourly.db.settings.bigDropThresholdGold) or 5)
-            Hourly:ShowBigDropAlert("|cffa335ee[Test Epic Drop]|r", Hourly.ICON_TEXTURE, g * 10000, "AH", 1)
+            testTierCycle = (testTierCycle % 3) + 1
+            local s = Hourly.db.settings
+            local g = (testTierCycle == 3 and (tonumber(s.bigDropTier3Gold) or 100))
+                or (testTierCycle == 2 and (tonumber(s.bigDropTier2Gold) or 25))
+                or (tonumber(s.bigDropThresholdGold) or 5)
+            local lbl = (testTierCycle == 3 and "|cffff8000[Test Legendary Drop]|r")
+                or (testTierCycle == 2 and "|cffa335ee[Test Epic Drop]|r")
+                or "|cff0070dd[Test Rare Drop]|r"
+            Hourly:ShowBigDropAlert(lbl, Hourly.ICON_TEXTURE, g * 10000, "AH", 1, testTierCycle)
         end
     end)
 
@@ -516,7 +570,7 @@ local function BuildSettingsFrame()
     miscScroll:SetPoint("BOTTOMRIGHT", pMiscOuter, "BOTTOMRIGHT", -26, 2)
 
     local pMisc = CreateFrame("Frame", nil, miscScroll)
-    pMisc:SetSize(446, 756)
+    pMisc:SetSize(446, 730)
     miscScroll:SetScrollChild(pMisc)
 
     -- 4A) Target Item Watch (Material / Fish / Ore / Drop Rate)
@@ -541,7 +595,7 @@ local function BuildSettingsFrame()
     local function TryPinCursorItem()
         if GetCursorInfo then
             local cType, cID, cLink = GetCursorInfo()
-            if cType == "item" and cID and not Hourly.IsSecret(cID) then
+            if (not Hourly.IsSecret(cType)) and cType == "item" and (not Hourly.IsSecret(cID)) and cID then
                 Hourly:SetPinnedItem(cID, nil, nil, cLink, false)
                 if ClearCursor then pcall(ClearCursor) end
                 return true
@@ -721,41 +775,20 @@ local function BuildSettingsFrame()
     widgets.hofLineRuns:SetJustifyH("LEFT")
     widgets.hofLineRuns:SetWordWrap(false)
 
-    -- 4E) Farm QoL & Bag Alerts + Kills & Instances
+    -- 4E) Kills & Instance Tracking
     y = y - 30
-    widgets.secQolMisc = CreateSectionHeader(pMisc, 14, y)
-
-    y = y - 22
-    widgets.cbBagWarn = CreateCheckbox(pMisc, 14, y, "showBagWarning")
-
-    local bagBox = CreateNumericBox(pMisc, "HourlyBagThreshBox", 34, 2)
-    bagBox:SetPoint("TOPLEFT", pMisc, "TOPLEFT", 268, y - 2)
-    local function CommitBagThresh(selfBox)
-        local n = tonumber(selfBox:GetText())
-        if not n or n < 1 then n = 1 end
-        if n > 30 then n = 30 end
-        n = math.floor(n)
-        Hourly.db.settings.bagWarningThreshold = n
-        selfBox:SetText(tostring(n))
-        selfBox:ClearFocus()
-        if Hourly.UpdateDisplay then Hourly:UpdateDisplay() end
-    end
-    bagBox:SetScript("OnEnterPressed", CommitBagThresh)
-    bagBox:SetScript("OnEditFocusLost", CommitBagThresh)
-    bagBox:SetScript("OnEscapePressed", function(selfBox)
-        selfBox:SetText(tostring(Hourly.db.settings.bagWarningThreshold or 3))
-        selfBox:ClearFocus()
-    end)
-    widgets.bagThreshEditBox = bagBox
-
-    y = y - 22
-    widgets.cbBagWarnSound = CreateCheckbox(pMisc, 14, y, "bagWarningSound")
+    widgets.secTrackingMisc = CreateSectionHeader(pMisc, 14, y)
 
     y = y - 22
     widgets.cbTrackInst = CreateCheckbox(pMisc, 14, y, "trackInstances")
 
     y = y - 22
     widgets.cbKillsTT = CreateCheckbox(pMisc, 14, y, "showKillsInTooltip")
+
+    y = y - 22
+    widgets.cbShowMapStats = CreateCheckbox(pMisc, 14, y, "showMapStats", function()
+        if Hourly.UpdateMapStatsCard then Hourly:UpdateMapStatsCard() end
+    end)
 
     -- 4F) Maintenance Tools
     y = y - 30
@@ -898,6 +931,12 @@ function Hourly:RefreshSettingsUI()
     widgets.cbShowMM.label:SetText(self:L("OPT_SHOW_MINIMAP"))
     widgets.cbShowMM:SetChecked(s.showMinimap)
 
+    widgets.cbSteadyGph.label:SetText(self:L("OPT_STEADY_GPH"))
+    widgets.cbSteadyGph:SetChecked(s.steadyEarlyGph)
+
+    widgets.cbColorblind.label:SetText(self:L("OPT_COLORBLIND"))
+    widgets.cbColorblind:SetChecked(s.colorblindMoney)
+
     widgets.sliderScale._updating = true
     widgets.sliderScale.title:SetText(self:L("OPT_SCALE"))
     widgets.sliderScale:SetValue(s.scale or 1.0)
@@ -929,6 +968,12 @@ function Hourly:RefreshSettingsUI()
     widgets.cbDeductExp.label:SetText(self:L("OPT_DEDUCT_EXPENSES"))
     widgets.cbDeductExp:SetChecked(s.deductExpenses)
 
+    widgets.cbStaleAH.label:SetText(self:L("OPT_STALE_AH"))
+    widgets.cbStaleAH:SetChecked(s.staleAHToVendor)
+
+    widgets.cbBoeGear.label:SetText(self:L("OPT_BOE_GEAR_VENDOR"))
+    widgets.cbBoeGear:SetChecked(s.boeGearVendor)
+
     widgets.cbTooltipPrices.label:SetText(self:L("OPT_ITEM_TOOLTIP"))
     widgets.cbTooltipPrices:SetChecked(s.showItemTooltipPrices)
 
@@ -946,22 +991,34 @@ function Hourly:RefreshSettingsUI()
     end
     widgets.ahStatusText:SetText(statusStr)
 
+    widgets.overridesText:SetText(string.format(self:L("OVERRIDES_COUNT_FMT"), self:GetItemOverridesCount()))
+    widgets.btnClearOverrides:SetText(self:L("BTN_CLEAR_OVERRIDES"))
+
     widgets.secAlerts:SetText(self:L("SEC_ALERTS"))
     widgets.cbBigDrop.label:SetText(self:L("OPT_BIG_DROP"))
     widgets.cbBigDrop:SetChecked(s.bigDropAlert)
 
-    local bdGold = math.max(1, math.floor(tonumber(s.bigDropThresholdGold) or 5))
-    widgets.bigDropEditBox:SetText(tostring(bdGold))
+    local bd1 = math.max(1, math.floor(tonumber(s.bigDropThresholdGold) or 5))
+    local bd2 = math.max(1, math.floor(tonumber(s.bigDropTier2Gold) or 25))
+    local bd3 = math.max(1, math.floor(tonumber(s.bigDropTier3Gold) or 100))
+    widgets.bigDropEditBox:SetText(tostring(bd1))
+    widgets.bigDropTier2Box:SetText(tostring(bd2))
+    widgets.bigDropTier3Box:SetText(tostring(bd3))
     widgets.btnTestAlert:SetText(self:L("BTN_TEST_ALERT"))
-    if s.bigDropAlert then
-        widgets.bigDropEditBox:Enable()
-        widgets.bigDropEditBox:SetAlpha(1.0)
-        widgets.lblBigDropSuffix:SetAlpha(1.0)
-    else
-        widgets.bigDropEditBox:ClearFocus()
-        widgets.bigDropEditBox:Disable()
-        widgets.bigDropEditBox:SetAlpha(0.4)
-        widgets.lblBigDropSuffix:SetAlpha(0.4)
+    local tierBoxes = { widgets.bigDropEditBox, widgets.bigDropTier2Box, widgets.bigDropTier3Box }
+    local tierLabels = { widgets.lblTier1, widgets.lblTier2, widgets.lblTier3, widgets.lblBigDropSuffix }
+    for _, box in ipairs(tierBoxes) do
+        if s.bigDropAlert then
+            box:Enable()
+            box:SetAlpha(1.0)
+        else
+            box:ClearFocus()
+            box:Disable()
+            box:SetAlpha(0.4)
+        end
+    end
+    for _, lbl in ipairs(tierLabels) do
+        lbl:SetAlpha(s.bigDropAlert and 1.0 or 0.4)
     end
 
     widgets.cbBigDropSound.label:SetText(self:L("OPT_BIG_DROP_SOUND"))
@@ -1132,27 +1189,15 @@ function Hourly:RefreshSettingsUI()
         self:L("HOF_BEST_GPH"), bestGphStr, self:L("HOF_LONGEST"), longStr
     ))
 
-    widgets.secQolMisc:SetText(self:L("SEC_QOL_MISC"))
-    widgets.cbBagWarn.label:SetText(self:L("OPT_BAG_WARN"))
-    widgets.cbBagWarn:SetChecked(s.showBagWarning)
-    local bThr = math.max(1, math.floor(tonumber(s.bagWarningThreshold) or 3))
-    widgets.bagThreshEditBox:SetText(tostring(bThr))
-    if s.showBagWarning then
-        widgets.bagThreshEditBox:Enable()
-        widgets.bagThreshEditBox:SetAlpha(1.0)
-    else
-        widgets.bagThreshEditBox:ClearFocus()
-        widgets.bagThreshEditBox:Disable()
-        widgets.bagThreshEditBox:SetAlpha(0.4)
-    end
-    widgets.cbBagWarnSound.label:SetText(self:L("OPT_BAG_WARN_SOUND"))
-    widgets.cbBagWarnSound:SetChecked(s.bagWarningSound)
-
+    widgets.secTrackingMisc:SetText(self:L("SEC_TRACKING_MISC"))
     widgets.cbTrackInst.label:SetText(self:L("OPT_TRACK_INST"))
     widgets.cbTrackInst:SetChecked(s.trackInstances)
 
     widgets.cbKillsTT.label:SetText(self:L("OPT_SHOW_KILLS_TT"))
     widgets.cbKillsTT:SetChecked(s.showKillsInTooltip)
+
+    widgets.cbShowMapStats.label:SetText(self:L("OPT_SHOW_MAP_STATS"))
+    widgets.cbShowMapStats:SetChecked(s.showMapStats)
 
     widgets.secToolsMisc:SetText(self:L("SEC_TOOLS_MISC"))
     widgets.btnScanAH:SetText(self:L("BTN_SCAN_AH"))

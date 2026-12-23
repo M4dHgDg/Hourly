@@ -37,7 +37,7 @@ function Hourly:IsItemOpenable(itemID)
             local found = false
             for _, line in ipairs(data.lines) do
                 local txt = line.leftText
-                if txt and not self.IsSecret(txt) then
+                if (not self.IsSecret(txt)) and txt then
                     if txt == openableStr or txt == lockedStr then
                         found = true
                         break
@@ -64,7 +64,7 @@ function Hourly:IsItemOpenable(itemID)
                 for i = 1, numLines do
                     local fs = _G["HourlyScanTooltipTextLeft" .. i]
                     local txt = fs and fs:GetText()
-                    if txt and not self.IsSecret(txt) then
+                    if (not self.IsSecret(txt)) and txt then
                         if txt == openableStr or txt == lockedStr then
                             found = true
                             break
@@ -96,7 +96,9 @@ function Hourly:RecountAHItems()
     return count
 end
 
-function Hourly:SaveItemRecord(itemID, vendorPrice, ahPrice, itemName, itemQuality)
+function Hourly:SaveItemRecord(itemID, vendorPrice, ahPrice, itemName, itemQuality, isPartialUpdate)
+    if self.IsSecret(itemID) then return nil end
+    itemID = tonumber(itemID)
     if not itemID or itemID <= 0 then return nil end
     if not self.db or not self.db.prices then return nil end
 
@@ -116,9 +118,15 @@ function Hourly:SaveItemRecord(itemID, vendorPrice, ahPrice, itemName, itemQuali
         rec.vendor = math.floor(vendorPrice)
     end
     if ahPrice ~= nil and ahPrice > 0 then
+        local newPrice = math.floor(ahPrice)
+        local nowTs = time()
+        -- Partial AH browse/page updates must NOT overwrite a fresh (< 24h) cheaper price with a more expensive page listing!
+        if isPartialUpdate and rec.ah and rec.ah > 0 and rec.ahUpdated and (nowTs - rec.ahUpdated) < 86400 and newPrice > rec.ah then
+            return rec
+        end
         local wasEmpty = not (rec.ah and rec.ah > 0)
-        rec.ah = math.floor(ahPrice)
-        rec.ahUpdated = time()
+        rec.ah = newPrice
+        rec.ahUpdated = nowTs
         if wasEmpty then
             self.db.ahMeta.itemCount = (self.db.ahMeta.itemCount or 0) + 1
         end
@@ -128,20 +136,42 @@ function Hourly:SaveItemRecord(itemID, vendorPrice, ahPrice, itemName, itemQuali
     return rec
 end
 
+local STALE_AH_DAYS = 7
+local STALE_AH_SECONDS = STALE_AH_DAYS * 86400
+
+local function IsAuctionatorPriceFresh(api, itemID, itemLink, usedLink)
+    if not (Hourly.db and Hourly.db.settings and Hourly.db.settings.staleAHToVendor) then
+        return true
+    end
+    if usedLink and itemLink and api.GetAuctionAgeByItemLink then
+        local ok, age = pcall(api.GetAuctionAgeByItemLink, "Hourly", itemLink)
+        if ok then
+            return (type(age) == "number" and age <= STALE_AH_DAYS)
+        end
+    elseif itemID and api.GetAuctionAgeByItemID then
+        local ok, age = pcall(api.GetAuctionAgeByItemID, "Hourly", itemID)
+        if ok then
+            return (type(age) == "number" and age <= STALE_AH_DAYS)
+        end
+    end
+    return true
+end
+
 -- Optional fallback to Auctionator / TSM if our own AH DB does not have a price yet
 function Hourly:GetExternalAHPrice(itemID, itemLink)
     if not itemID and not itemLink then return 0 end
 
     if Auctionator and Auctionator.API and Auctionator.API.v1 then
-        if itemLink and Auctionator.API.v1.GetAuctionPriceByItemLink then
-            local ok, price = pcall(Auctionator.API.v1.GetAuctionPriceByItemLink, "Hourly", itemLink)
-            if ok and type(price) == "number" and price > 0 then
+        local api = Auctionator.API.v1
+        if itemLink and api.GetAuctionPriceByItemLink then
+            local ok, price = pcall(api.GetAuctionPriceByItemLink, "Hourly", itemLink)
+            if ok and type(price) == "number" and price > 0 and IsAuctionatorPriceFresh(api, itemID, itemLink, true) then
                 return math.floor(price)
             end
         end
-        if itemID and Auctionator.API.v1.GetAuctionPriceByItemID then
-            local ok, price = pcall(Auctionator.API.v1.GetAuctionPriceByItemID, "Hourly", itemID)
-            if ok and type(price) == "number" and price > 0 then
+        if itemID and api.GetAuctionPriceByItemID then
+            local ok, price = pcall(api.GetAuctionPriceByItemID, "Hourly", itemID)
+            if ok and type(price) == "number" and price > 0 and IsAuctionatorPriceFresh(api, itemID, itemLink, false) then
                 return math.floor(price)
             end
         end
@@ -200,19 +230,50 @@ function Hourly:GetItemPrice(itemID, vendorOverride, qualityOverride, itemNameOv
     vendor = (vendor and vendor > 0) and math.floor(vendor) or ((rec and rec.vendor) or 0)
     qual = qual ~= nil and qual or (rec and rec.quality)
 
+    -- Per-item user overrides (Exclude = 0g, Vendor-Only = Vendor price)
+    local override = self.GetItemOverride and self:GetItemOverride(itemID)
+    if override == "exclude" then
+        return 0, "EXCLUDED", vendor, 0
+    elseif override == "vendor" then
+        return vendor, "VENDOR", vendor, 0
+    end
+
     local isGray = (qual == 0)
     local isBoP = (bType == BIND_ON_PICKUP)
     if isGray or isBoP then
         return vendor, "VENDOR", vendor, 0
     end
 
-    local ahRaw = (rec and rec.ah) or 0
+    -- Optional: value BoE Weapons (classID=2) & Armor (classID=4) at Vendor price
+    local cfg = self.db and self.db.settings
+    if cfg and cfg.boeGearVendor and qual and qual >= 2 then
+        local classID = nil
+        if C_Item and C_Item.GetItemInfoInstant then
+            local okC, _, _, _, _, _, cid = pcall(C_Item.GetItemInfoInstant, itemID)
+            if okC then classID = cid end
+        elseif GetItemInfoInstant then
+            local okC, _, _, _, _, _, cid = pcall(GetItemInfoInstant, itemID)
+            if okC then classID = cid end
+        end
+        if classID == 2 or classID == 4 then
+            return vendor, "VENDOR", vendor, 0
+        end
+    end
+
+    -- Prefer Auctionator / TSM when installed & fresh (exact market/min buyout),
+    -- falling back to Hourly's built-in AH cache if no external AH addon has a price.
+    local ahRaw = 0
     local ahSource = "AH"
-    if ahRaw <= 0 then
-        local ext = self:GetExternalAHPrice(itemID, itemLink)
-        if ext > 0 then
-            ahRaw = ext
-            ahSource = "EXTERNAL"
+    local ext = self:GetExternalAHPrice(itemID, itemLink)
+    if ext > 0 then
+        ahRaw = ext
+        ahSource = "EXTERNAL"
+    else
+        ahRaw = (rec and rec.ah) or 0
+        if ahRaw > 0 and cfg and cfg.staleAHToVendor and rec and rec.ahUpdated and rec.ahUpdated > 0 then
+            if (time() - rec.ahUpdated) > STALE_AH_SECONDS then
+                ahRaw = 0
+            end
         end
     end
 
@@ -324,17 +385,23 @@ chunkFrame:SetScript("OnUpdate", function()
 
     local stopAt = math.min(replicateIndex + CHUNK_SIZE - 1, replicateTotal - 1)
     for i = replicateIndex, stopAt do
-        local itemName, _, count, quality, _, _, _, _, _, buyoutPrice, _, _, _, _, itemID = C_AuctionHouse.GetReplicateItemInfo(i)
-        if itemID and buyoutPrice and buyoutPrice > 0 then
-            count = (count and count > 0) and count or 1
+        -- C_AuctionHouse.GetReplicateItemInfo returns 18 values:
+        -- 1:name, 3:count, 4:quality, 10:buyoutPrice, 14:owner, 15:ownerFullName, 16:saleStatus, 17:itemID, 18:hasAllInfo
+        local itemName, _, count, quality, _, _, _, _, _, buyoutPrice, _, _, _, _, _, saleStatus, itemID = C_AuctionHouse.GetReplicateItemInfo(i)
+        -- Require count > 0 and unsold (saleStatus ~= 1) so incomplete/stack rows never inflate unit prices!
+        if type(itemID) == "number" and itemID > 0
+            and type(buyoutPrice) == "number" and buyoutPrice > 0
+            and type(count) == "number" and count > 0
+            and saleStatus ~= 1
+        then
             local unitPrice = math.floor(buyoutPrice / count)
             if unitPrice > 0 then
                 local existing = replicateMins[itemID]
                 if not existing or unitPrice < existing.price then
                     replicateMins[itemID] = {
                         price = unitPrice,
-                        name = itemName,
-                        quality = quality,
+                        name = (type(itemName) == "string" and itemName ~= "") and itemName or nil,
+                        quality = (type(quality) == "number" and quality >= 0) and quality or nil,
                     }
                 end
             end
@@ -377,7 +444,7 @@ local function CaptureBrowseResults()
         local itemID = res.itemKey and res.itemKey.itemID
         local minPrice = res.minPrice
         if itemID and minPrice and minPrice > 0 then
-            Hourly:SaveItemRecord(itemID, nil, minPrice)
+            Hourly:SaveItemRecord(itemID, nil, minPrice, nil, nil, true)
             updated = updated + 1
         end
     end
@@ -389,9 +456,18 @@ end
 
 local function CaptureCommodityResult(itemID)
     if not itemID or not C_AuctionHouse or not C_AuctionHouse.GetCommoditySearchResultInfo then return end
-    local ok, info = pcall(C_AuctionHouse.GetCommoditySearchResultInfo, itemID, 1)
-    if ok and info and info.unitPrice and info.unitPrice > 0 then
-        Hourly:SaveItemRecord(itemID, nil, info.unitPrice)
+    local num = (C_AuctionHouse.GetNumCommoditySearchResults and C_AuctionHouse.GetNumCommoditySearchResults(itemID)) or 1
+    local minUnit = nil
+    for idx = 1, math.min(num, 25) do
+        local ok, info = pcall(C_AuctionHouse.GetCommoditySearchResultInfo, itemID, idx)
+        if ok and info and type(info.unitPrice) == "number" and info.unitPrice > 0 then
+            if not minUnit or info.unitPrice < minUnit then
+                minUnit = info.unitPrice
+            end
+        end
+    end
+    if minUnit and minUnit > 0 then
+        Hourly:SaveItemRecord(itemID, nil, minUnit, nil, nil, true)
         passiveUpdatedCount = passiveUpdatedCount + 1
         SchedulePassiveNotify()
     end
@@ -399,9 +475,20 @@ end
 
 local function CaptureItemSearchResult(itemKey)
     if not itemKey or not itemKey.itemID or not C_AuctionHouse or not C_AuctionHouse.GetItemSearchResultInfo then return end
-    local ok, info = pcall(C_AuctionHouse.GetItemSearchResultInfo, itemKey, 1)
-    if ok and info and info.buyoutAmount and info.buyoutAmount > 0 then
-        Hourly:SaveItemRecord(itemKey.itemID, nil, info.buyoutAmount)
+    local num = (C_AuctionHouse.GetNumItemSearchResults and C_AuctionHouse.GetNumItemSearchResults(itemKey)) or 1
+    local minUnit = nil
+    for idx = 1, math.min(num, 25) do
+        local ok, info = pcall(C_AuctionHouse.GetItemSearchResultInfo, itemKey, idx)
+        if ok and info and type(info.buyoutAmount) == "number" and info.buyoutAmount > 0 then
+            local qty = (type(info.quantity) == "number" and info.quantity > 0) and info.quantity or 1
+            local unit = math.floor(info.buyoutAmount / qty)
+            if unit > 0 and (not minUnit or unit < minUnit) then
+                minUnit = unit
+            end
+        end
+    end
+    if minUnit and minUnit > 0 then
+        Hourly:SaveItemRecord(itemKey.itemID, nil, minUnit, nil, nil, true)
         passiveUpdatedCount = passiveUpdatedCount + 1
         SchedulePassiveNotify()
     end
@@ -414,9 +501,10 @@ local function CaptureLegacyAuctionPage()
 
     local pageMins = {}
     for i = 1, numBatch do
-        local name, _, count, quality, _, _, _, _, _, buyoutPrice, _, _, _, _, _, _, itemID = GetAuctionItemInfo("list", i)
-        if itemID and buyoutPrice and buyoutPrice > 0 then
-            count = (count and count > 0) and count or 1
+        local name, _, count, quality, _, _, _, _, _, buyoutPrice, _, _, _, _, _, saleStatus, itemID = GetAuctionItemInfo("list", i)
+        if type(itemID) == "number" and itemID > 0 and type(buyoutPrice) == "number" and buyoutPrice > 0
+            and type(count) == "number" and count > 0 and saleStatus ~= 1
+        then
             local unitPrice = math.floor(buyoutPrice / count)
             if unitPrice > 0 then
                 local existing = pageMins[itemID]
@@ -429,7 +517,7 @@ local function CaptureLegacyAuctionPage()
 
     local updated = 0
     for itemID, info in pairs(pageMins) do
-        Hourly:SaveItemRecord(itemID, nil, info.price, info.name, info.quality)
+        Hourly:SaveItemRecord(itemID, nil, info.price, info.name, info.quality, true)
         updated = updated + 1
     end
     if updated > 0 then
@@ -580,7 +668,7 @@ local function AppendHourlyTooltipPrice(tooltip, itemID, itemLink)
     if tooltip ~= GameTooltip and tooltip ~= ItemRefTooltip and tooltip ~= ShoppingTooltip1 and tooltip ~= ShoppingTooltip2 then
         return
     end
-    if not itemID or Hourly.IsSecret(itemID) then return end
+    if Hourly.IsSecret(itemID) or not itemID then return end
 
     local _, _, quality, _, _, _, _, _, _, _, sellPrice, _, _, bindType = Hourly.GetItemInfoCompat(itemLink or itemID)
     if quality == nil then
@@ -590,16 +678,30 @@ local function AppendHourlyTooltipPrice(tooltip, itemID, itemLink)
     local rec = Hourly.db.prices and Hourly.db.prices[itemID]
     local vendor = (sellPrice and sellPrice > 0) and math.floor(sellPrice) or ((rec and rec.vendor) or 0)
 
-    local ahRaw = (rec and rec.ah) or 0
-    local ahUpdated = rec and rec.ahUpdated or 0
-    if ahRaw <= 0 and quality ~= 0 and bindType ~= BIND_ON_PICKUP then
-        ahRaw = Hourly:GetExternalAHPrice(itemID, itemLink)
+    local ahRaw = 0
+    local ahUpdated = 0
+    if quality ~= 0 and bindType ~= BIND_ON_PICKUP then
+        local ext = Hourly:GetExternalAHPrice(itemID, itemLink)
+        if ext > 0 then
+            ahRaw = ext
+        else
+            ahRaw = (rec and rec.ah) or 0
+            ahUpdated = (rec and rec.ahUpdated) or 0
+        end
+    end
+
+    local override = Hourly.GetItemOverride and Hourly:GetItemOverride(itemID)
+    if override == "exclude" then
+        tooltip:AddDoubleLine("|cffffd100Hourly|r", "|cffff6655Excluded (0g)|r")
+        return
     end
 
     if vendor <= 0 and ahRaw <= 0 then return end
 
     local parts = {}
-    if ahRaw > 0 and quality ~= 0 and bindType ~= BIND_ON_PICKUP then
+    if override == "vendor" then
+        table.insert(parts, "|cffffaa33[Vendor-Only]|r")
+    elseif ahRaw > 0 and quality ~= 0 and bindType ~= BIND_ON_PICKUP then
         local ageStr = (ahUpdated and ahUpdated > 0) and (" |cff888888(" .. Hourly:FormatRelativeTime(ahUpdated) .. ")|r") or ""
         table.insert(parts, "|cff55ff55AH:|r " .. Hourly:FormatMoney(ahRaw, true) .. ageStr)
     end
@@ -618,10 +720,12 @@ function Hourly:InitTooltipPrices()
 
     if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and Enum and Enum.TooltipDataType and Enum.TooltipDataType.Item then
         TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, function(tooltip, data)
-            if not data or Hourly.IsSecret(data) then return end
+            if Hourly.IsSecret(data) or not data then return end
             local itemID = data.id
             local itemLink = data.hyperlink
-            if not itemID and itemLink and not Hourly.IsSecret(itemLink) then
+            if Hourly.IsSecret(itemID) then itemID = nil end
+            if Hourly.IsSecret(itemLink) then itemLink = nil end
+            if not itemID and itemLink then
                 itemID = tonumber(itemLink:match("item:(%d+)"))
             end
             if itemID then
@@ -632,7 +736,7 @@ function Hourly:InitTooltipPrices()
         GameTooltip:HookScript("OnTooltipSetItem", function(tooltip)
             if not tooltip.GetItem then return end
             local _, link = tooltip:GetItem()
-            if link and not Hourly.IsSecret(link) then
+            if (not Hourly.IsSecret(link)) and link then
                 local itemID = tonumber(link:match("item:(%d+)"))
                 if itemID then
                     AppendHourlyTooltipPrice(tooltip, itemID, link)
@@ -666,13 +770,13 @@ local function AppendMobDropTooltip(tooltip, unit)
     local mobName = nil
     if tooltip.GetUnit then
         local okU, n = pcall(tooltip.GetUnit, tooltip)
-        if okU and n and not Hourly.IsSecret(n) and n ~= "" then
+        if okU and (not Hourly.IsSecret(n)) and n and n ~= "" then
             mobName = n
         end
     end
     if not mobName and UnitName then
         local okN, n = pcall(UnitName, unit)
-        if okN and n and not Hourly.IsSecret(n) and n ~= "" then
+        if okN and (not Hourly.IsSecret(n)) and n and n ~= "" then
             mobName = n
         end
     end
@@ -709,7 +813,7 @@ function Hourly:InitMobTooltipDropRate()
             local unit = "mouseover"
             if tooltip.GetUnit then
                 local ok, _, u = pcall(tooltip.GetUnit, tooltip)
-                if ok and u and not Hourly.IsSecret(u) then unit = u end
+                if ok and (not Hourly.IsSecret(u)) and u then unit = u end
             end
             AppendMobDropTooltip(tooltip, unit)
         end)
@@ -718,7 +822,7 @@ function Hourly:InitMobTooltipDropRate()
             local unit = "mouseover"
             if tooltip.GetUnit then
                 local ok, _, u = pcall(tooltip.GetUnit, tooltip)
-                if ok and u and not Hourly.IsSecret(u) then unit = u end
+                if ok and (not Hourly.IsSecret(u)) and u then unit = u end
             end
             AppendMobDropTooltip(tooltip, unit)
         end)

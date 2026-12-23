@@ -1,5 +1,44 @@
 # Changelog
 
+## v1.2.0
+
+### New Features
+- **Loot Log Category Filters (`All | Loot | Mine | Herb | Skin | Fish | PP | DE`)**
+  - Filter your session drops by source with color-coded category badges (`[Mine]`, `[Herb]`, `[Skin]`, `[Fish]`, `[PP]`, `[DE]`) and per-category subtotal counts & gold values in the footer.
+- **Loot Log Right-Click Context Menu (`Pin` / `Vendor-Only` / `Exclude 0g` / `Remove`)**
+  - Taint-free context menu on every Loot Log row to pin/unpin a target item, force **Always Vendor Price**, **Exclude (0g)**, or **Remove** a single row from the active session without resetting.
+  - Per-item overrides are saved account-wide, trigger instant live session recalculation, display `[Vendor-Only]` / `Excluded (0g)` in item tooltips, and can be cleared from `Pricing & Alerts`.
+- **World Map Farm Stats Overlay (`MapStats.lua`)**
+  - Hovering any zone on the World Map with saved History runs displays a sleek card with **Runs**, **Total Time**, **Avg G/h**, **Best G/h**, **Avg XP/h**, and **Pinned Item/h**—with an on-map **`Hourly`** toggle button and `Misc` setting.
+- **3-Tier Big Drop Alerts (Nice / Great / Huge) + Hover Pause + AoE Sound Coalescing**
+  - Configurable 3-tier gold thresholds (default `5g` / `25g` / `100g`) with distinct border colors (Gold / Epic Purple / Legendary Orange), hold durations, and tiered sounds.
+  - Hovering the toast banner pauses the fade timer so you can read drops calmly; AoE multi-drops coalesce to a single highest-tier sound per frame.
+- **Pricing & Accuracy Upgrades**
+  - **Steady Early G/h (`~`):** Optional 10-minute baseline smoothing during the first 10 minutes of a session so an early drop doesn't spike the bar to unrealistic numbers (History saves exact rates).
+  - **Vendor Floor:** Tooltip displays the guaranteed minimum value if all looted items were vendored.
+  - **Stale AH Price Protection:** Automatically falls back to Vendor price if an AH price (Hourly cache or Auctionator) is older than 7 days.
+  - **BoE Weapons/Armor = Vendor:** Optional checkbox in `Pricing & Alerts` to value BoE gear at Vendor price.
+- **Solo-Only Mob Drop Rate & Rested-Aware Kills to Level**
+  - Mob tooltip drop rate stats now record strictly while solo so party/raid loot sharing never skews drop percentages.
+  - `Kills to Level` parses rested XP bonuses and uses `GetXPExhaustion()` for accurate rested + normal kill estimates.
+- **Dungeon / Micro-Map Zone Normalization, Keybindings, Colorblind Mode & TSV Export**
+  - Dungeons/raids save under their instance name (e.g. *The Stockade* instead of *Stormwind City*), and cave/building micro-maps roll up to their parent zone.
+  - Native WoW **Keybindings** (`Bindings.xml`) for **Pause/Resume**, **Reset Session**, and **Show/Hide Bar**.
+  - **Text-Only / Colorblind Money** option (`12g 34s` letters instead of coin icons).
+  - **1-Click TSV Export** dialog in both **Loot Log** and **Farm History** for Excel / Google Sheets.
+
+### Bug Fixes & Improvements
+- **Fixed Fishing Tracking (`UNIT_SPELLCAST_CHANNEL_START` / `STOP`):** Properly tracks channeled Fishing casts across 20+ second bobber waits and works reliably with Leatrix Plus instant auto-loot.
+- **Fixed Vendor / Mailbox Gold Double-Counting:** Added a 3-second post-close guard across Merchant/Mail/Trade/Bank/AH windows plus a strict loot/Pick Pocket/Quest whitelist on positive `PLAYER_MONEY` deltas so selling loot or collecting AH payouts never inflates G/h.
+- **Fixed AH Full-Scan `itemID` Index & Inflated Price Overwrites:** Fixed `C_AuctionHouse.GetReplicateItemInfo` reading index `17` (`itemID`) instead of index `15` (`ownerFullName`), skipped `count <= 0` and sold (`saleStatus == 1`) rows, divided search results by `quantity`, prevented partial AH browsing from overwriting fresher cheaper prices, and prioritized fresh **Auctionator / TSM** prices over Hourly's fallback cache.
+- **Fixed Midnight / `16001` Secret Boolean Error (`UnitIsAFK`):** Reordered `IsSecret(...)` guards across all modules so secret booleans/values inside instances never throw Lua errors.
+- **Fixed Tooltip Top Loot Sorting:** Main tooltip **`Top Loot (by Value)`** now always displays your top 5 most valuable drops regardless of the Loot Log's `Qty` / `Recent` sort.
+- **Fixed Level-Up XP Race & Group Roll Spam:** Handles `PLAYER_XP_UPDATE` firing before `UnitLevel` increments and filters `|HlootHistory:` roll chatter.
+- **Clean Dev TOC Packaging:** Wrapped `Libs\` entries in `#@non-debug@` for zero local `LUA_WARNING`s while still bundling libraries automatically in CurseForge releases.
+- **Removed Low Bag Space Warning:** Kept Hourly focused strictly on farm & session tracking.
+
+---
+
 ## v1.1.0
 
 ### New Features

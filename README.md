@@ -14,25 +14,28 @@ Track your real **Gold/hour**, **XP/min & XP/hour (with Time-to-Level & ~Kills)*
   - **Poor (Gray) & Soulbound (BoP) items** always use **Vendor** price.
   - Includes looted coins & quest gold without double-counting vendor sales, mail, bank, or trades.
 - **Optional Net Profit Mode:** Tracks and deducts repair bills, vendor purchases, and flight path expenses.
-- **Auto-Updating AH Price Cache + Item Tooltip Prices:** Automatically learns AH prices when you visit or browse the Auction House (with **Auctionator** & **TSM** fallback) and shows cached AH & Vendor prices right in item tooltips.
+- **Auctionator / TSM + Built-In AH Cache + Item Tooltip Prices:** Prioritizes fresh **Auctionator** / **TSM** prices with automatic fallback to Hourly's own auto-updating AH cache, **7-day stale AH protection**, optional **BoE Weapons/Armor = Vendor**, **Vendor Floor** readout, and cached AH & Vendor prices right in item tooltips.
+- **Per-Item Overrides & Surgical Removal:** Right-click any Loot Log row to set **Always Vendor Price**, **Exclude (0g)**, **Pin Target Item**, or **Remove** a single drop from your session without resetting—with instant live recalculation.
 - **Zero Double-Counting or Fake Spikes:**
   - **Openable Containers:** Auto-deducts opened clams, strongboxes, lockboxes, and junkboxes so only their contents count.
   - **Disenchanting:** Auto-deducts disenchanted session items when dust/shards are received and tracks **All-Time Disenchant Net Profit**.
-  - **Destroyed Items & Vendor Purchases:** Deleting items deducts them; buying vendor supplies never inflates G/h.
+  - **Destroyed Items, Vendor Sales & Mailbox Payouts:** Deleting items deducts them; selling loot, buying supplies, or collecting AH mail never inflates G/h.
 
-### Modular 1-Line Display & Visual Themes
+### Modular 1-Line Display, Themes & Ergonomics
 Toggle any metric independently and pick from **3 Visual Presets** (**Classic Gold**, **Minimal Dark**, **Text-Only / Transparent**):
-- **Gold / hour**
-- **XP / minute** and/or **XP / hour** with **Time-to-Level** & **~Kills to Level** *(e.g. `48.2k XP/h (1h 15m, ~42 kills)`)*
+- **Gold / hour** *(with optional **Smooth Early G/h** `~10m` baseline and **Colorblind / Text-only** `12g 34s` mode)*
+- **XP / minute** and/or **XP / hour** with **Time-to-Level** & **Rested-Aware ~Kills to Level** *(e.g. `48.2k XP/h (1h 15m, ~42 kills)`)*
 - **Honor / hour** & **Reputation / hour** *(with per-faction breakdown)*
 - **Instance Lockouts** *(e.g. `Inst: 2/5` with next expiry countdown & current run timer)*
 - **Farm Goal Progress** *(Gold or Honor target with `%`, ETA, and celebration banner)*
 - **Pinned Target Item** *(icon + count + `Items/hour`, e.g. Mithril Ore or Oily Blackmouth)*
-- **Low Bag Space Warning** *(`[2 bags]` / `[BAGS FULL!]` when normal bags run low)*
 - **All-Time Pick Pocket (Rogue)** & **All-Time Trade Tips**
+- **Native WoW Keybindings** *(Pause/Resume, Reset Session, Show/Hide Bar)*
 
-### Big Drop Alerts & 1-Click Share to Chat
-- **Big Drop Toast & Sound:** Configurable Gold threshold with floating toast banner, chat announcement, and coin sound (`Test` button included).
+### 3-Tier Big Drop Alerts, Loot Log Categories, World Map Stats & Export
+- **3-Tier Big Drop Alerts (Nice / Great / Huge):** Configurable thresholds (`5g` / `25g` / `100g`) with Gold / Epic / Legendary toast banners, hover-to-pause fade, and per-frame AoE sound coalescing.
+- **Categorized Loot Log:** Filter drops by **`All | Loot | Mine | Herb | Skin | Fish | PP | DE`** with per-category subtotals and 1-click **TSV Export** for Excel / Google Sheets.
+- **World Map Farm Stats Overlay:** Hover any zone on the World Map to see your historical Runs, Time, Avg/Best G/h, Avg XP/h, and Pinned Item/h.
 - **Share to Chat:** One-click sharing to Raid / Party / Guild (plain-text formatting) or **Shift + Click** to insert into your chat box—from Settings, Loot Log, or History.
 
 ### Target Item Watch, Mob Tooltip Drop Rate & Farm History
@@ -61,7 +64,7 @@ Toggle any metric independently and pick from **3 Visual Presets** (**Classic Go
 | **Left-Click + Drag** | Move bar *(when unlocked)* |
 | **Right-Click Bar** | Open Settings |
 | **Shift + Right-Click Bar** | Reset session |
-| **Right-Click Loot Log Row** | Pin / Unpin item as Target Item |
+| **Right-Click Loot Log Row** | Context menu: Pin / Vendor-Only / Exclude (0g) / Remove |
 | **Minimap Coin Icon** | Left: Toggle bar · Right: Settings · Shift+Left: Reset · Drag: Move around minimap |
 
 ---

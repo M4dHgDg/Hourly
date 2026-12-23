@@ -2,15 +2,17 @@
 ## Title: |cffffd100Hourly|r
 ## Notes: Lightweight 1-line Gold/hour, XP/TTL, Honor/hour, Reputation/hour, Instance Lockout, Big Drop Alert, and Farm History tracker.
 ## Author: M4dHgDg
-## Version: 1.1.0
+## Version: 1.2.0
 ## IconTexture: Interface\Icons\INV_Misc_Coin_02
 ## SavedVariables: HourlyDB
 ## X-Curse-Project-ID: 1875580
 
-Libs\LibStub\LibStub.lua
-Libs\CallbackHandler-1.0\CallbackHandler-1.0.lua
-Libs\LibDataBroker-1.1\LibDataBroker-1.1.lua
-Libs\LibDBIcon-1.0\LibDBIcon-1.0.lua
+#@non-debug@
+# Libs\LibStub\LibStub.lua
+# Libs\CallbackHandler-1.0\CallbackHandler-1.0.lua
+# Libs\LibDataBroker-1.1\LibDataBroker-1.1.lua
+# Libs\LibDBIcon-1.0\LibDBIcon-1.0.lua
+#@end-non-debug@
 
 Locales.lua
 Core.lua
@@ -18,5 +20,6 @@ Pricing.lua
 Tracking.lua
 Display.lua
 History.lua
+MapStats.lua
 Minimap.lua
 Settings.lua

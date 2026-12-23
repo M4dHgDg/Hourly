@@ -19,3 +19,4 @@ ignore:
   - README.md
   - debug
   - Sajatkepek
+  - bug.txt

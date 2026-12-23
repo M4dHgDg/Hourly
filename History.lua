@@ -322,16 +322,25 @@ local function CreateHistoryFrame()
     f.tabItems:SetPoint("LEFT", f.tabZones, "RIGHT", 4, 0)
 
     f.clearAllBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    f.clearAllBtn:SetSize(70, 21)
+    f.clearAllBtn:SetSize(64, 21)
     f.clearAllBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, -34)
     f.clearAllBtn:SetScript("OnClick", function()
         selectedRunIDs = {}
         Hourly:ClearHistory()
     end)
 
+    f.exportHistBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    f.exportHistBtn:SetSize(56, 21)
+    f.exportHistBtn:SetPoint("RIGHT", f.clearAllBtn, "LEFT", -4, 0)
+    f.exportHistBtn:SetScript("OnClick", function()
+        if Hourly.ShowExportDialog then
+            Hourly:ShowExportDialog(Hourly:L("EXPORT_TITLE"), Hourly:BuildHistoryTSV())
+        end
+    end)
+
     f.saveBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    f.saveBtn:SetSize(78, 21)
-    f.saveBtn:SetPoint("RIGHT", f.clearAllBtn, "LEFT", -4, 0)
+    f.saveBtn:SetSize(72, 21)
+    f.saveBtn:SetPoint("RIGHT", f.exportHistBtn, "LEFT", -4, 0)
     f.saveBtn:SetScript("OnClick", function()
         Hourly:SaveCurrentRun(nil, false)
     end)
@@ -602,6 +611,9 @@ function Hourly:RefreshHistoryUI()
     end
     historyFrame.saveBtn:SetText(self:L("BTN_SAVE_RUN"))
     historyFrame.clearAllBtn:SetText(self:L("BTN_CLEAR_HIST"))
+    if historyFrame.exportHistBtn then
+        historyFrame.exportHistBtn:SetText(self:L("BTN_EXPORT"))
+    end
     historyFrame.compareHeader:SetText(self:L("COMPARE_HEADER"))
     historyFrame.clearSelBtn:SetText(self:L("BTN_CLEAR_SEL"))
     historyFrame.resumeBtn:SetText(self:L("BTN_RESUME_RUN"))
